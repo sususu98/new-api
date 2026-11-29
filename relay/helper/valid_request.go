@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -43,6 +44,8 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 		request, err = GetAndValidateAlphaSearchRequest(c)
 	case types.RelayFormatDeepSeekTools:
 		request, err = GetAndValidateDeepSeekToolsRequest(c)
+	case types.RelayFormatGeminiInteractions:
+		request, err = GetAndValidateGeminiInteractionsRequest(c)
 
 	case types.RelayFormatOpenAIImage:
 		request, err = GetAndValidOpenAIImageRequest(c, relayMode)
@@ -170,6 +173,255 @@ func GetAndValidateAlphaSearchRequest(c *gin.Context) (*dto.AlphaSearchRequest, 
 	}
 	request.RawBody = rawBody
 	return request, nil
+}
+
+// GetAndValidateGeminiInteractionsRequest validates the routing and billing
+// fields of POST /v1beta/interactions in a single top-level JSON pass without
+// reflection-unmarshaling large multimodal payloads, rejecting duplicate
+// routing/billing keys that could smuggle past validation.
+func GetAndValidateGeminiInteractionsRequest(c *gin.Context) (*dto.GeminiInteractionsRequest, error) {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	rawBody, err := storage.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if len(rawBody) == 0 || !ojson.ValidBytes(rawBody) {
+		return nil, errors.New("request body must be a JSON object")
+	}
+	root := ojson.ParseBytes(rawBody)
+	if !root.IsObject() {
+		return nil, errors.New("request body must be a JSON object")
+	}
+
+	var (
+		model       string
+		agent       string
+		streamPtr   *bool
+		genCfg      *dto.GeminiInteractionsGenerationConfig
+		modelCount  int
+		agentCount  int
+		streamCount int
+		genCfgCount int
+		validateErr error
+	)
+	root.ForEach(func(key, val ojson.Result) bool {
+		switch key.String() {
+		case "model":
+			modelCount++
+			if modelCount > 1 {
+				validateErr = errors.New("model must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if val.Type != ojson.String {
+					validateErr = errors.New("model must be a string")
+					return false
+				}
+				model = strings.TrimSpace(val.String())
+			}
+		case "agent":
+			agentCount++
+			if agentCount > 1 {
+				validateErr = errors.New("agent must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if val.Type != ojson.String {
+					validateErr = errors.New("agent must be a string")
+					return false
+				}
+				agent = strings.TrimSpace(val.String())
+			}
+		case "stream":
+			streamCount++
+			if streamCount > 1 {
+				validateErr = errors.New("stream must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if !val.IsBool() {
+					validateErr = errors.New("stream must be a boolean")
+					return false
+				}
+				v := val.Bool()
+				streamPtr = &v
+			}
+		case "generation_config":
+			genCfgCount++
+			if genCfgCount > 1 {
+				validateErr = errors.New("generation_config must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if !val.IsObject() {
+					validateErr = errors.New("generation_config must be an object")
+					return false
+				}
+				cfg := &dto.GeminiInteractionsGenerationConfig{}
+				maxTokCount := 0
+				val.ForEach(func(gk, gv ojson.Result) bool {
+					switch gk.String() {
+					case "max_output_tokens":
+						maxTokCount++
+						if maxTokCount > 1 {
+							validateErr = errors.New("max_output_tokens must be provided once")
+							return false
+						}
+						if gv.Type != ojson.Null {
+							if gv.Type != ojson.Number {
+								validateErr = errors.New("max_output_tokens is invalid")
+								return false
+							}
+							parsed, parseErr := strconv.ParseUint(strings.TrimSpace(gv.Raw), 10, 64)
+							if parseErr != nil || parsed > uint64(maxTokensLimit) {
+								validateErr = errors.New("max_output_tokens is invalid")
+								return false
+							}
+							maxTok := uint(parsed)
+							cfg.MaxOutputTokens = &maxTok
+						}
+					case "thinking_level":
+						if gv.Type == ojson.String {
+							cfg.ThinkingLevel = strings.TrimSpace(gv.String())
+						}
+					case "temperature":
+						if gv.Type == ojson.Number {
+							if f, fErr := strconv.ParseFloat(strings.TrimSpace(gv.Raw), 64); fErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+								cfg.Temperature = &f
+							}
+						}
+					case "top_p":
+						if gv.Type == ojson.Number {
+							if f, fErr := strconv.ParseFloat(strings.TrimSpace(gv.Raw), 64); fErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+								cfg.TopP = &f
+							}
+						}
+					}
+					return true
+				})
+				if validateErr != nil {
+					return false
+				}
+				genCfg = cfg
+			}
+		}
+		return true
+	})
+	if validateErr != nil {
+		return nil, validateErr
+	}
+	if (model == "" && agent == "") || (model != "" && agent != "") {
+		return nil, errors.New("request requires exactly one of model or agent")
+	}
+	if trimmed, ok := strings.CutPrefix(model, "models/"); ok && trimmed != "" {
+		model = trimmed
+	}
+
+	req := &dto.GeminiInteractionsRequest{
+		Model:            model,
+		Agent:            agent,
+		Stream:           streamPtr,
+		GenerationConfig: genCfg,
+	}
+	if storage.IsDisk() {
+		req.TokenMeta = dto.ExtractGeminiInteractionsTokenMeta(rawBody, req.MaxOutputTokensPtr())
+	} else {
+		req.RawBody = rawBody
+	}
+	return req, nil
+}
+
+// ValidateGeminiInteractionsOutboundBody ensures post-override JSON retains a
+// valid single model/agent selector and bounded max_output_tokens.
+func ValidateGeminiInteractionsOutboundBody(jsonData []byte) error {
+	if len(jsonData) == 0 || !ojson.ValidBytes(jsonData) {
+		return errors.New("interactions request body must be a JSON object")
+	}
+	root := ojson.ParseBytes(jsonData)
+	if !root.IsObject() {
+		return errors.New("interactions request body must be a JSON object")
+	}
+	var model, agent string
+	var modelCount, agentCount, genCfgCount int
+	var validateErr error
+	root.ForEach(func(key, val ojson.Result) bool {
+		switch key.String() {
+		case "model":
+			modelCount++
+			if modelCount > 1 {
+				validateErr = errors.New("model must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if val.Type != ojson.String {
+					validateErr = errors.New("model must be a string")
+					return false
+				}
+				model = strings.TrimSpace(val.String())
+			}
+		case "agent":
+			agentCount++
+			if agentCount > 1 {
+				validateErr = errors.New("agent must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if val.Type != ojson.String {
+					validateErr = errors.New("agent must be a string")
+					return false
+				}
+				agent = strings.TrimSpace(val.String())
+			}
+		case "generation_config":
+			genCfgCount++
+			if genCfgCount > 1 {
+				validateErr = errors.New("generation_config must be provided once")
+				return false
+			}
+			if val.Type != ojson.Null {
+				if !val.IsObject() {
+					validateErr = errors.New("generation_config must be an object")
+					return false
+				}
+				maxTokCount := 0
+				val.ForEach(func(gk, gv ojson.Result) bool {
+					if gk.String() == "max_output_tokens" {
+						maxTokCount++
+						if maxTokCount > 1 {
+							validateErr = errors.New("max_output_tokens must be provided once")
+							return false
+						}
+						if gv.Type != ojson.Null {
+							if gv.Type != ojson.Number {
+								validateErr = errors.New("max_output_tokens is invalid")
+								return false
+							}
+							parsed, parseErr := strconv.ParseUint(strings.TrimSpace(gv.Raw), 10, 64)
+							if parseErr != nil || parsed > uint64(maxTokensLimit) {
+								validateErr = errors.New("max_output_tokens is invalid")
+								return false
+							}
+						}
+					}
+					return true
+				})
+				if validateErr != nil {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	if validateErr != nil {
+		return validateErr
+	}
+	if (model == "" && agent == "") || (model != "" && agent != "") {
+		return errors.New("request requires exactly one of model or agent")
+	}
+	return nil
 }
 
 // GetAndValidateDeepSeekToolsRequest keeps the raw body for forwarding. The

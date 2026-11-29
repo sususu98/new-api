@@ -382,7 +382,7 @@ func (m *callMedia) Attachments() []jsplugin.Attachment {
 		return m.attachments
 	}
 	m.listed = true
-	if bytes.Contains(m.view, []byte("[media:")) || bytes.Contains(m.view, []byte("file")) || bytes.Contains(m.view, []byte("image")) || bytes.Contains(m.view, []byte("source")) {
+	if bytes.Contains(m.view, []byte("[media:")) || bytes.Contains(m.view, []byte("file")) || bytes.Contains(m.view, []byte("image")) || bytes.Contains(m.view, []byte("source")) || bytes.Contains(m.view, []byte("uri")) {
 		m.walkAttachments(gjson.ParseBytes(m.view), "", "", "")
 	}
 	if m.form != nil {
@@ -439,6 +439,16 @@ func (m *callMedia) walkAttachments(value gjson.Result, pointer, key, parentType
 			m.addReference(mediaKind(mime, ""), mime, uri, "", pointer)
 		case key == "image_url" && value.Get("url").Type == gjson.String:
 			m.remoteImage(value.Get("url").Str, pointer+"/url")
+		case (blockType == "image" || blockType == "audio" || blockType == "video" || blockType == "document") && value.Get("uri").Type == gjson.String:
+			mime := value.Get("mime_type").Str
+			if mime == "" {
+				mime = value.Get("mimeType").Str
+			}
+			kind := blockType
+			if mime != "" {
+				kind = mediaKind(mime, "")
+			}
+			m.addReference(kind, mime, value.Get("uri").Str, "", pointer+"/uri")
 		}
 		value.ForEach(func(name, member gjson.Result) bool {
 			m.walkAttachments(member, pointer+"/"+escapePointer(name.String()), name.String(), blockType)

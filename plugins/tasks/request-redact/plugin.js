@@ -232,28 +232,54 @@ function pushText(fields, path, value) {
 // Message content: a string, or parts in the OpenAI, Responses, Claude or
 // Gemini shape. Claude tool results nest their own content, and a Claude
 // document may carry its text in the body.
+const INTERACTIONS_RESULT_TYPES = [
+  "function_result",
+  "code_execution_result",
+  "mcp_server_tool_result",
+  "url_context_result",
+  "google_search_result",
+];
+
+function collectInteractionsResult(fields, path, result) {
+  if (typeof result === "string") {
+    pushText(fields, path, result);
+  } else if (Array.isArray(result)) {
+    collectContent(fields, path, result);
+  } else if (isObject(result) && Array.isArray(result.items)) {
+    collectContent(fields, path + "/items", result.items);
+  }
+}
+
+function collectContentPart(fields, partPath, part) {
+  if (typeof part === "string") {
+    pushText(fields, partPath, part);
+    return;
+  }
+  if (!isObject(part) || part.thought === true) return;
+  if (typeof part.text === "string" && (part.type === undefined || TEXT_PART_TYPES.includes(part.type))) {
+    pushText(fields, partPath + "/text", part.text);
+  } else if (part.type === "tool_result") {
+    collectContent(fields, partPath + "/content", part.content);
+  } else if (INTERACTIONS_RESULT_TYPES.includes(part.type)) {
+    collectInteractionsResult(fields, partPath + "/result", part.result);
+  } else if (part.type === "document" && isObject(part.source)) {
+    if (part.source.type === "text") pushText(fields, partPath + "/source/data", part.source.data);
+    else if (part.source.type === "content") collectContent(fields, partPath + "/source/content", part.source.content);
+  }
+}
+
 function collectContent(fields, path, content) {
   if (typeof content === "string") {
     pushText(fields, path, content);
     return;
   }
+  if (isObject(content)) {
+    collectContentPart(fields, path, content);
+    return;
+  }
   if (!Array.isArray(content)) return;
   for (let i = 0; i < content.length; i++) {
-    const part = content[i];
-    const partPath = path + "/" + i;
-    if (typeof part === "string") {
-      pushText(fields, partPath, part);
-      continue;
-    }
-    if (!isObject(part) || part.thought === true) continue;
-    if (typeof part.text === "string" && (part.type === undefined || TEXT_PART_TYPES.includes(part.type))) {
-      pushText(fields, partPath + "/text", part.text);
-    } else if (part.type === "tool_result") {
-      collectContent(fields, partPath + "/content", part.content);
-    } else if (part.type === "document" && isObject(part.source)) {
-      if (part.source.type === "text") pushText(fields, partPath + "/source/data", part.source.data);
-      else if (part.source.type === "content") collectContent(fields, partPath + "/source/content", part.source.content);
-    }
+    collectContentPart(fields, path + "/" + i, content[i]);
   }
 }
 
@@ -291,6 +317,7 @@ function collectTexts(body) {
       if (!isObject(item)) continue;
       if (item.content !== undefined) collectContent(fields, itemPath + "/content", item.content);
       else if (item.type === "function_call_output") collectContent(fields, itemPath + "/output", item.output);
+      else if (INTERACTIONS_RESULT_TYPES.includes(item.type)) collectInteractionsResult(fields, itemPath + "/result", item.result);
       else if (TEXT_PART_TYPES.includes(item.type)) pushText(fields, itemPath + "/text", item.text);
     }
   }
@@ -301,10 +328,14 @@ function collectTexts(body) {
     }
   }
   for (const key of ["systemInstruction", "system_instruction"]) {
-    if (isObject(body[key])) collectContent(fields, "/" + key + "/parts", body[key].parts);
+    if (typeof body[key] === "string") pushText(fields, "/" + key, body[key]);
+    else if (isObject(body[key])) collectContent(fields, "/" + key + "/parts", body[key].parts);
   }
   for (const key of TASK_TEXT_KEYS) collectContent(fields, "/" + key, body[key]);
   if (isObject(body.input)) {
+    if (body.input.content !== undefined) collectContent(fields, "/input/content", body.input.content);
+    else if (INTERACTIONS_RESULT_TYPES.includes(body.input.type)) collectInteractionsResult(fields, "/input/result", body.input.result);
+    else if (TEXT_PART_TYPES.includes(body.input.type)) pushText(fields, "/input/text", body.input.text);
     collectContent(fields, "/input/prompt", body.input.prompt);
     pushText(fields, "/input/negative_prompt", body.input.negative_prompt);
     if (Array.isArray(body.input.messages)) {

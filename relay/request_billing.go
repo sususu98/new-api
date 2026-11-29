@@ -35,6 +35,8 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 			meta.MaxTokens = int(lo.FromPtr(request.MaxOutputTokens))
 		case *dto.ClaudeRequest:
 			meta.MaxTokens = int(lo.FromPtr(request.MaxTokens))
+		case *dto.GeminiInteractionsRequest:
+			meta.MaxTokens = int(lo.FromPtr(request.MaxOutputTokensPtr()))
 		case *dto.ImageRequest:
 			meta = request.GetTokenCountMeta()
 		}

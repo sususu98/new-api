@@ -313,6 +313,18 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
 		return
 	}
+	if format == types.RelayFormatGeminiInteractions {
+		// Official InteractionSSEEvent ErrorEvent schema requires event_type="error".
+		payload := gin.H{
+			"event_type": "error",
+			"error":      apiError.ToOpenAIError(upstreamURLs...),
+		}
+		if body, err := common.Marshal(payload); err == nil {
+			_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", body)
+			c.Writer.Flush()
+		}
+		return
+	}
 	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
 	Done(c)
 }

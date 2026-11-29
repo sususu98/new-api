@@ -463,6 +463,22 @@ func buildRouteURL(route dto.AdvancedCustomRoute, converter string, info *relayc
 	if shouldUseGeminiStreamURL(converter, info) {
 		useGeminiStreamGenerateContentURL(parsedURL)
 	}
+	if info != nil && info.RelayMode == relayconstant.RelayModeGeminiInteractions && converter == relayconvert.ConverterNone {
+		sanitized := relaycommon.StripSensitiveQueryParams(info.RequestURLPath)
+		if _, rawQuery, hasQuery := strings.Cut(sanitized, "?"); hasQuery && rawQuery != "" {
+			if clientQuery, parseErr := url.ParseQuery(rawQuery); parseErr == nil && len(clientQuery) > 0 {
+				query := parsedURL.Query()
+				for key, vals := range clientQuery {
+					if !query.Has(key) {
+						for _, val := range vals {
+							query.Add(key, val)
+						}
+					}
+				}
+				parsedURL.RawQuery = query.Encode()
+			}
+		}
+	}
 	if info != nil && info.RelayMode == relayconstant.RelayModeRealtime {
 		switch parsedURL.Scheme {
 		case "https":

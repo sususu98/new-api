@@ -37,6 +37,34 @@ func GetFullRequestURL(baseURL string, requestURL string, channelType int) strin
 	return fullRequestURL
 }
 
+// StripSensitiveQueryParams removes client authentication query parameters
+// (such as ?key=) before forwarding a request URL to an upstream provider.
+func StripSensitiveQueryParams(rawURL string) string {
+	if rawURL == "" {
+		return rawURL
+	}
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	query := parsedURL.Query()
+	if len(query) == 0 {
+		return rawURL
+	}
+	changed := false
+	for key := range query {
+		if isSensitiveURLQueryKey(key) {
+			query.Del(key)
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURL
+	}
+	parsedURL.RawQuery = query.Encode()
+	return parsedURL.String()
+}
+
 func SanitizeURLForLog(rawURL string) string {
 	if rawURL == "" {
 		return rawURL

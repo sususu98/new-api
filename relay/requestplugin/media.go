@@ -85,7 +85,7 @@ func (m inlineMedia) dimensions() (int, int) {
 // scanMedia finds the inline media of a JSON body and returns the body with
 // each media string replaced by "[media:N]", the view a stage hook reads.
 func scanMedia(body []byte) ([]byte, []inlineMedia) {
-	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) {
+	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) && !bytes.Contains(body, []byte("mime_type")) && !bytes.Contains(body, []byte("mimeType")) {
 		return body, nil
 	}
 	var view bytes.Buffer
@@ -102,8 +102,16 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 	switch {
 	case value.IsObject():
 		mimeMember := ""
-		if value.Get("type").Str == "base64" && value.Get("media_type").Type == gjson.String {
+		blockType := value.Get("type").Str
+		if blockType == "base64" && value.Get("media_type").Type == gjson.String {
 			mimeMember = "media_type"
+		} else if (blockType == "image" || blockType == "audio" || blockType == "video" || blockType == "document") && value.Get("data").Type == gjson.String {
+			for _, name := range []string{"mime_type", "mimeType"} {
+				if value.Get(name).Type == gjson.String {
+					mimeMember = name
+					break
+				}
+			}
 		} else if key == "inlineData" || key == "inline_data" {
 			for _, name := range []string{"mimeType", "mime_type"} {
 				if value.Get(name).Type == gjson.String {

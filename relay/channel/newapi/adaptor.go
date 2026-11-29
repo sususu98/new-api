@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -33,6 +34,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	if info.RelayMode == relayconstant.RelayModeAlphaSearch {
 		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, "/v1/alpha/search", info.ChannelType), nil
 	}
+	if info.RelayMode == relayconstant.RelayModeGeminiInteractions {
+		return relaycommon.GetFullRequestURL(strings.TrimRight(info.ChannelBaseUrl, "/"), relaycommon.StripSensitiveQueryParams(info.RequestURLPath), info.ChannelType), nil
+	}
 	return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, info.RequestURLPath, info.ChannelType), nil
 }
 
@@ -50,8 +54,11 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 			}
 			req.Set("anthropic-version", anthropicVersion)
 		}
-	case types.RelayFormatGemini:
+	case types.RelayFormatGemini, types.RelayFormatGeminiInteractions:
 		req.Set("x-goog-api-key", info.ApiKey)
+		if info.RelayFormat == types.RelayFormatGeminiInteractions && req.Get("Content-Type") == "" {
+			req.Set("Content-Type", "application/json")
+		}
 	}
 	return nil
 }
