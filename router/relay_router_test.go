@@ -146,6 +146,79 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
+func TestGeminiInteractionsRoutesAuthenticateAndValidateThroughDistributor(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "interactions-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "inttestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+
+	tests := []struct {
+		name       string
+		target     string
+		headerKey  string
+		contentTyp string
+		body       string
+		wantStatus int
+		wantSubstr string
+	}{
+		{
+			name:       "v1beta header auth with models prefix reaches channel selection",
+			target:     "/v1beta/interactions",
+			headerKey:  "x-goog-api-key",
+			contentTyp: "application/json",
+			body:       `{"model":"models/gemini-2.5-flash","input":"hi"}`,
+			wantStatus: http.StatusNotFound,
+			wantSubstr: `"code":"model_not_found"`,
+		},
+		{
+			name:       "v1 query key auth with agent reaches channel selection",
+			target:     "/v1/interactions?key=inttestkey",
+			contentTyp: "application/json",
+			body:       `{"agent":"deep-research-preview-04-2026","input":"hi"}`,
+			wantStatus: http.StatusNotFound,
+			wantSubstr: `"code":"model_not_found"`,
+		},
+		{
+			name:       "non-json content type rejected to prevent filter and billing bypass",
+			target:     "/v1beta/interactions",
+			headerKey:  "x-goog-api-key",
+			contentTyp: "text/plain",
+			body:       `{"model":"gemini-2.5-flash","input":"hi"}`,
+			wantStatus: http.StatusBadRequest,
+			wantSubstr: "Content-Type must be application/json",
+		},
+		{
+			name:       "empty content type normalized and duplicate agent key blocked",
+			target:     "/v1beta/interactions",
+			headerKey:  "x-goog-api-key",
+			contentTyp: "",
+			body:       `{"agent":"cheap","agent":"expensive","input":"hi"}`,
+			wantStatus: http.StatusBadRequest,
+			wantSubstr: "agent must be provided once",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+			if tc.headerKey != "" {
+				req.Header.Set(tc.headerKey, "inttestkey")
+			}
+			if tc.contentTyp != "" {
+				req.Header.Set("Content-Type", tc.contentTyp)
+			}
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			assert.Equal(t, tc.wantStatus, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), tc.wantSubstr)
+		})
+	}
+}
+
 func setupRelayRouterTestDB(t *testing.T) {
 	t.Helper()
 

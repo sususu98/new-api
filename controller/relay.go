@@ -54,6 +54,8 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 		err = relay.AlphaSearchHelper(c, info)
 	case relayconstant.RelayModeToolsSearch, relayconstant.RelayModeToolsFetch:
 		err = relay.DeepSeekToolsHelper(c, info)
+	case relayconstant.RelayModeGeminiInteractions:
+		err = relay.GeminiInteractionsHelper(c, info)
 	default:
 		err = relay.TextHelper(c, info)
 	}
@@ -280,6 +282,18 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	}
+	if format == types.RelayFormatGeminiInteractions {
+		// Official InteractionSSEEvent ErrorEvent schema requires event_type="error".
+		payload := gin.H{
+			"event_type": "error",
+			"error":      apiError.ToOpenAIError(upstreamURLs...),
+		}
+		if body, err := common.Marshal(payload); err == nil {
+			_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", body)
+			c.Writer.Flush()
+		}
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})

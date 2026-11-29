@@ -154,6 +154,7 @@ func TestMultiprotocolGatewayEndpointTypes(t *testing.T) {
 		constant.EndpointTypeOpenAIResponseCompact,
 		constant.EndpointTypeAnthropic,
 		constant.EndpointTypeGemini,
+		constant.EndpointTypeGeminiInteractions,
 		constant.EndpointTypeOpenAIAlphaSearch,
 	}
 

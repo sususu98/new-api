@@ -162,6 +162,20 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
 	version := model_setting.GetGeminiVersionSetting(info.UpstreamModelName)
 
+	if info.RelayMode == constant.RelayModeGeminiInteractions {
+		sanitizedPath := relaycommon.StripSensitiveQueryParams(info.RequestURLPath)
+		pathOnly, rawQuery, hasQuery := strings.Cut(sanitizedPath, "?")
+		apiVersion := version
+		if strings.HasPrefix(pathOnly, "/v1/interactions") {
+			apiVersion = "v1"
+		}
+		query := ""
+		if hasQuery && rawQuery != "" {
+			query = "?" + rawQuery
+		}
+		return fmt.Sprintf("%s/%s/interactions%s", strings.TrimRight(info.ChannelBaseUrl, "/"), apiVersion, query), nil
+	}
+
 	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
 		return fmt.Sprintf("%s/%s/models/%s:predict", info.ChannelBaseUrl, version, info.UpstreamModelName), nil
 	}
@@ -189,6 +203,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("x-goog-api-key", info.ApiKey)
+	if info.RelayFormat == types.RelayFormatGeminiInteractions && req.Get("Content-Type") == "" {
+		req.Set("Content-Type", "application/json")
+	}
 	return nil
 }
 

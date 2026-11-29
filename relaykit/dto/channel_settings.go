@@ -240,6 +240,8 @@ const (
 	advancedCustomEndpointPathDeepSeekToolsSearch    = "/v1/tools/search"
 	advancedCustomEndpointPathDeepSeekToolsFetch     = "/v1/tools/fetch"
 	advancedCustomEndpointPathClaudeMessages         = "/v1/messages"
+	advancedCustomEndpointPathGeminiInteractions     = "/v1beta/interactions"
+	advancedCustomEndpointPathGeminiInteractionsV1   = "/v1/interactions"
 	advancedCustomEndpointPathJinaRerank             = "/v1/rerank"
 	advancedCustomEndpointPathImageGeneration        = "/v1/images/generations"
 	advancedCustomEndpointPathEmbeddings             = "/v1/embeddings"
@@ -376,6 +378,8 @@ func advancedCustomEndpointTypeFromIncomingPath(incomingPath string) (types.Endp
 		return types.EndpointTypeDeepSeekToolsFetch, true
 	case advancedCustomEndpointPathClaudeMessages:
 		return types.EndpointTypeAnthropic, true
+	case advancedCustomEndpointPathGeminiInteractions, advancedCustomEndpointPathGeminiInteractionsV1:
+		return types.EndpointTypeGeminiInteractions, true
 	case advancedCustomEndpointPathJinaRerank:
 		return types.EndpointTypeJinaRerank, true
 	case advancedCustomEndpointPathImageGeneration:

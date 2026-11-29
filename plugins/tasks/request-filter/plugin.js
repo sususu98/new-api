@@ -145,11 +145,38 @@ function pushJSON(texts, value) {
 // Gemini shape. Claude tool calls and results and Gemini function calls and
 // responses count too; a tool result block other than text or a file counts
 // as its JSON. A Claude document may carry its text in the body.
+const INTERACTIONS_CALL_TYPES = [
+  "function_call",
+  "code_execution_call",
+  "mcp_server_tool_call",
+  "url_context_call",
+  "google_search_call",
+];
+const INTERACTIONS_RESULT_TYPES = [
+  "function_result",
+  "code_execution_result",
+  "mcp_server_tool_result",
+  "url_context_result",
+  "google_search_result",
+];
+
+function collectInteractionsResult(texts, result) {
+  if (typeof result === "string") {
+    pushText(texts, result);
+  } else if (Array.isArray(result)) {
+    collectContent(texts, result, true);
+  } else if (isObject(result)) {
+    if (Array.isArray(result.items)) collectContent(texts, result.items, true);
+    else pushJSON(texts, result);
+  }
+}
+
 function collectContent(texts, content, inToolResult) {
   if (typeof content === "string") {
     pushText(texts, content);
     return;
   }
+  if (isObject(content)) content = [content];
   if (!Array.isArray(content)) return;
   for (const part of content) {
     if (typeof part === "string") {
@@ -177,6 +204,15 @@ function collectContent(texts, content, inToolResult) {
       if (isObject(response.response)) {
         for (const value of Object.values(response.response)) pushJSON(texts, value);
       }
+    } else if (INTERACTIONS_CALL_TYPES.includes(part.type)) {
+      pushText(texts, part.name);
+      pushJSON(texts, part.arguments);
+    } else if (INTERACTIONS_RESULT_TYPES.includes(part.type)) {
+      pushText(texts, part.name);
+      collectInteractionsResult(texts, part.result);
+    } else if (part.type === "thought") {
+      collectContent(texts, part.summary);
+      pushText(texts, part.thought);
     } else if (inToolResult && part.type !== "image") {
       pushJSON(texts, part);
     }
@@ -196,8 +232,12 @@ function collectInputItems(texts, items) {
     if (!isObject(item)) continue;
     pushText(texts, item.name);
     if (item.content !== undefined) collectContent(texts, item.content);
-    else if (item.type === "function_call") pushJSON(texts, item.arguments);
-    else if (item.type === "custom_tool_call") pushJSON(texts, item.input);
+    else if (INTERACTIONS_CALL_TYPES.includes(item.type)) pushJSON(texts, item.arguments);
+    else if (INTERACTIONS_RESULT_TYPES.includes(item.type)) collectInteractionsResult(texts, item.result);
+    else if (item.type === "thought") {
+      collectContent(texts, item.summary);
+      pushText(texts, item.thought);
+    } else if (item.type === "custom_tool_call") pushJSON(texts, item.input);
     else if (OUTPUT_ITEM_TYPES.includes(item.type)) collectContent(texts, item.output);
     else if (TEXT_PART_TYPES.includes(item.type)) pushText(texts, item.text);
   }
@@ -263,7 +303,8 @@ function collectTexts(body, format) {
     }
   }
   for (const instruction of [body.systemInstruction, body.system_instruction]) {
-    if (isObject(instruction)) collectContent(texts, instruction.parts);
+    if (typeof instruction === "string") pushText(texts, instruction);
+    else if (isObject(instruction)) collectContent(texts, instruction.parts);
   }
   // Tool names, descriptions and parameter schemas, in every format.
   pushJSON(texts, body.tools);
@@ -283,6 +324,7 @@ function collectTexts(body, format) {
   }
   for (const key of TASK_TEXT_KEYS) collectContent(texts, body[key]);
   if (isObject(body.input)) {
+    collectInputItems(texts, [body.input]);
     collectContent(texts, body.input.prompt);
     pushText(texts, body.input.negative_prompt);
     if (Array.isArray(body.input.messages)) {
