@@ -545,6 +545,8 @@ func TokenAuth() func(c *gin.Context) {
 		// gemini api 从query中获取key
 		if c.Request.URL.Path == "/v1/models" ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/models") ||
+			c.Request.URL.Path == "/v1beta/interactions" ||
+			c.Request.URL.Path == "/v1/interactions" ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/models") ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
 			skKey := c.Query("key")

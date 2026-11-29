@@ -1267,6 +1267,10 @@ func TestRequestFilterLegacyCheckedText(t *testing.T) {
 		{"gemini function declarations", "gemini", gemini, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"functionDeclarations":[{"name":"lookup","description":"falcon"}]}]}`},
 		{"gemini embedding", "gemini", "/v1beta/models/e:embedContent", `{"content":{"parts":[{"text":"falcon"}]}}`},
 		{"gemini batch embedding", "gemini", "/v1beta/models/e:batchEmbedContents", `{"requests":[{"model":"models/e","content":{"parts":[{"text":"falcon"}]}}]}`},
+		{"gemini interactions string system instruction", "gemini_interactions", "/v1beta/interactions", `{"model":"gemini-2.5-flash","system_instruction":"project falcon","input":"hi"}`},
+		{"gemini interactions single content object input", "gemini_interactions", "/v1beta/interactions", `{"model":"gemini-2.5-flash","input":{"type":"text","text":"project falcon"}}`},
+		{"gemini interactions turn function call and result", "gemini_interactions", "/v1beta/interactions", `{"model":"gemini-2.5-flash","input":[{"role":"user","content":[{"type":"function_result","name":"lookup","result":{"items":[{"type":"text","text":"falcon"}]}}]}]}`},
+		{"gemini interactions top-level code execution call", "gemini_interactions", "/v1beta/interactions", `{"model":"gemini-2.5-flash","input":[{"type":"code_execution_call","arguments":{"code":"print('falcon')"}}]}`},
 		{"rerank query", "rerank", "/v1/rerank", `{"query":"falcon","documents":["a"]}`},
 		{"rerank document", "rerank", "/v1/rerank", `{"query":"q","documents":["a","falcon"]}`},
 		{"rerank document object", "rerank", "/v1/rerank", `{"query":"q","documents":[{"text":"falcon"}]}`},
@@ -1415,4 +1419,69 @@ func TestContentModerationImagesAndDocuments(t *testing.T) {
 	require.NotNil(t, result.Rejected)
 	assert.Equal(t, "moderation.flagged", result.Rejected.Code)
 	assert.Equal(t, []string{`[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`}, inputs)
+}
+
+func TestGeminiInteractionsRequestPluginsMediaAndGuards(t *testing.T) {
+	// 1. Inline media {"type":"image","mime_type":"image/png","data":"..."} is isolated as [media:0]
+	// while request-redact redacts string system_instruction, turn content, and function_result.
+	interactionsBody := `{
+		"model": "gemini-2.5-flash",
+		"system_instruction": "contact admin@example.com",
+		"input": [
+			{"role": "user", "content": [
+				{"type": "text", "text": "mail user@example.com"},
+				{"type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo="},
+				{"type": "function_result", "name": "lookup", "result": {"items": [{"type": "text", "text": "found leak@example.com"}]}}
+			]}
+		]
+	}`
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("request-redact")
+	require.True(t, found)
+	cfg, err := plugin.ValidateConfig(json.RawMessage(`{"categories":["email"]}`))
+	require.NoError(t, err)
+	dryRes := requestplugin.DryRun(t.Context(), requestplugin.DryRunInput{
+		Format:   "gemini_interactions",
+		Model:    "gemini-2.5-flash",
+		Group:    "default",
+		Body:     []byte(interactionsBody),
+		Instance: &request_plugin_setting.Instance{ID: "rp_int", Name: "Redact", Plugin: "request-redact", Enabled: true, Global: true, Config: cfg},
+	})
+	require.Nil(t, dryRes.Rejected)
+	require.Nil(t, dryRes.Failed)
+	assert.Equal(t, "contact [REDACTED]", gjson.GetBytes(dryRes.Body, "system_instruction").Str)
+	assert.Equal(t, "mail [REDACTED]", gjson.GetBytes(dryRes.Body, "input.0.content.0.text").Str)
+	assert.Equal(t, "iVBORw0KGgo=", gjson.GetBytes(dryRes.Body, "input.0.content.1.data").Str)
+	assert.Equal(t, "found [REDACTED]", gjson.GetBytes(dryRes.Body, "input.0.content.2.result.items.0.text").Str)
+
+	// 2. content-moderation inspects gemini_interactions user text and inline image media.
+	var modInputs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		modInputs = append(modInputs, gjson.GetBytes(raw, "input").Raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(moderationResult(map[string]bool{"violence": false})))
+	}))
+	t.Cleanup(server.Close)
+	modPlugin, found := jsplugin.DefaultRegistry.Generation().Get("content-moderation")
+	require.True(t, found)
+	modCfgRaw, err := common.Marshal(map[string]any{"url": server.URL + "/v1/moderations"})
+	require.NoError(t, err)
+	modCfg, err := modPlugin.ValidateConfig(modCfgRaw)
+	require.NoError(t, err)
+	modRes := requestplugin.DryRun(t.Context(), requestplugin.DryRunInput{
+		Format:   "gemini_interactions",
+		Model:    "gemini-2.5-flash",
+		Group:    "default",
+		Body:     []byte(`{"model":"gemini-2.5-flash","input":[{"role":"user","content":[{"type":"text","text":"hello world"},{"type":"image","mime_type":"image/png","data":"iVBORw0KGgo="}]}]}`),
+		Instance: &request_plugin_setting.Instance{ID: "rp_mod", Name: "Mod", Plugin: "content-moderation", Enabled: true, Global: true, Config: modCfg},
+	})
+	require.Nil(t, modRes.Rejected)
+	require.Nil(t, modRes.Failed)
+	assert.Equal(t, []string{`"hello world"`, `[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]`}, modInputs)
+
+	// 3. SameBillingFields guards agent on outbound patches.
+	require.ErrorContains(t, relaycommon.SameBillingFields(
+		[]byte(`{"agent":"cheap-agent","input":"hi"}`),
+		[]byte(`{"agent":"expensive-agent","input":"hi"}`),
+	), "agent")
 }

@@ -306,10 +306,11 @@ func ReasoningEffortFromJSON(format types.RelayFormat, data []byte) (string, boo
 			return string(kitreasoning.EffortHigh), true
 		}
 		return "", hasThinkingType
-	case types.RelayFormatGemini:
+	case types.RelayFormatGemini, types.RelayFormatGeminiInteractions:
 		level, hasLevel := firstStringValue(data,
 			"generationConfig.thinkingConfig.thinkingLevel",
 			"generation_config.thinking_config.thinking_level",
+			"generation_config.thinking_level",
 		)
 		if level != "" {
 			return level, true

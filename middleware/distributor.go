@@ -354,6 +354,7 @@ type jsonModelKeyCounter struct {
 	key          [32]byte
 	keyLen       int
 	count        int
+	agentCount   int
 }
 
 func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
@@ -379,8 +380,13 @@ func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
 			c.inString = false
 			if c.isKey {
 				var key string
-				if c.keyLen <= len(c.key) && common.Unmarshal(c.key[:c.keyLen], &key) == nil && key == "model" {
-					c.count++
+				if c.keyLen <= len(c.key) && common.Unmarshal(c.key[:c.keyLen], &key) == nil {
+					switch key {
+					case "model":
+						c.count++
+					case "agent":
+						c.agentCount++
+					}
 				}
 				c.expectingKey = false
 				c.isKey = false
@@ -410,6 +416,84 @@ func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
 		}
 	}
 	return len(data), nil
+}
+
+func getInteractionsModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
+	contentType := strings.ToLower(strings.TrimSpace(c.ContentType()))
+	if contentType == "" {
+		c.Request.Header.Set("Content-Type", "application/json")
+	} else if contentType != "application/json" {
+		return nil, errors.New("Content-Type must be application/json")
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	var keys jsonModelKeyCounter
+	if storage.IsDisk() {
+		reader, err := storage.NewReader()
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		valid, err := ojson.ValidReader(io.TeeReader(reader, &keys))
+		if err != nil {
+			return nil, err
+		}
+		if !valid {
+			return nil, errors.New("invalid JSON request body")
+		}
+	} else {
+		requestBody, err := storage.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		if !ojson.ValidBytes(requestBody) {
+			return nil, errors.New("invalid JSON request body")
+		}
+		_, _ = keys.Write(requestBody)
+	}
+	if keys.count > 1 {
+		return nil, errors.New("model must be provided once")
+	}
+	if keys.agentCount > 1 {
+		return nil, errors.New("agent must be provided once")
+	}
+	values, err := common.ReadBodyJSONFields(storage, "model", "agent", "group")
+	if err != nil {
+		return nil, err
+	}
+	modelName, err := getJSONStringValue(values[0], "model")
+	if err != nil {
+		return nil, err
+	}
+	agentName, err := getJSONStringValue(values[1], "agent")
+	if err != nil {
+		return nil, err
+	}
+	group, err := getJSONStringValue(values[2], "group")
+	if err != nil {
+		return nil, err
+	}
+	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
+		return nil, seekErr
+	}
+	c.Request.Body = io.NopCloser(storage)
+
+	modelName = strings.TrimSpace(modelName)
+	agentName = strings.TrimSpace(agentName)
+	if modelName != "" && agentName != "" {
+		return nil, errors.New("request requires exactly one of model or agent")
+	}
+	if modelName == "" {
+		modelName = agentName
+	} else if trimmed, ok := strings.CutPrefix(modelName, "models/"); ok && trimmed != "" {
+		modelName = trimmed
+	}
+	return &ModelRequest{
+		Model: modelName,
+		Group: group,
+	}, nil
 }
 
 func getJSONStringValue(result ojson.Result, field string) (string, error) {
@@ -499,6 +583,17 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		if _, ok := c.Get("relay_mode"); !ok {
 			c.Set("relay_mode", relayMode)
 		}
+	} else if c.Request.URL.Path == "/v1beta/interactions" || c.Request.URL.Path == "/v1/interactions" {
+		// Interactions always takes a JSON object body; parse via BodyStorage
+		// directly regardless of Content-Type so duplicate model/agent keys
+		// cannot smuggle past distributor validation.
+		req, err := getInteractionsModelFromJSONBody(c)
+		if err != nil {
+			return nil, false, err
+		}
+		modelRequest.Model = req.Model
+		modelRequest.Group = req.Group
+		c.Set("relay_mode", relayconstant.RelayModeGeminiInteractions)
 	} else if strings.HasPrefix(c.Request.URL.Path, "/v1beta/models/") || strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
 		// Gemini API 路径处理: /v1beta/models/gemini-2.0-flash:generateContent
 		relayMode := relayconstant.RelayModeGemini

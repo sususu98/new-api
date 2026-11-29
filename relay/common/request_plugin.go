@@ -161,6 +161,7 @@ func CapRequestPluginRecord(record []RequestPluginRecord) []RequestPluginRecord 
 // usage the upstream reports.
 var billingFields = []string{
 	"model",
+	"agent",
 	"stream",
 	"stream_options",
 	"n",
