@@ -1,0 +1,159 @@
+name: Build & Push Docker Image (GHCR, fork)
+
+on:
+  push:
+    tags:
+      - '*-xcodecli'
+      - '*-sususu'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name to build (e.g., v1.0.0-rc.52-xcodecli)'
+        required: true
+        type: string
+      push_latest:
+        description: 'Also update the latest tag'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build_single_arch:
+    name: Build & push (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      push_latest: ${{ steps.version.outputs.push_latest }}
+
+    permissions:
+      packages: write
+      contents: read
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && 0 || 1 }}
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve tag & write VERSION
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            if ! git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+              echo "::error::Tag '$TAG' does not exist"
+              exit 1
+            fi
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          PUSH_LATEST="true"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PUSH_LATEST" = "false" ]; then
+            PUSH_LATEST="false"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "PUSH_LATEST=$PUSH_LATEST" >> "$GITHUB_ENV"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "push_latest=$PUSH_LATEST" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$TAG" > VERSION
+          echo "Building tag: $TAG (push_latest=$PUSH_LATEST) for ${{ matrix.arch }}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Normalize repository name & image tags
+        id: image_tags
+        env:
+          REPO_NAME: ${{ github.repository }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          GHCR_REPO="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_REPO=$GHCR_REPO" >> "$GITHUB_ENV"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${GHCR_REPO}:${TAG}-${ARCH}"
+            if [ "$PUSH_LATEST" = "true" ]; then
+              echo "ghcr.io/${GHCR_REPO}:latest-${ARCH}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract metadata (labels)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ env.GHCR_REPO }}
+
+      - name: Build & push single-arch
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.image_tags.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+  create_manifest:
+    name: Create multi-arch manifest
+    needs: [build_single_arch]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - name: Normalize repository name
+        env:
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          GHCR_REPO="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
+          echo "GHCR_REPO=$GHCR_REPO" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create & push manifest (version tag)
+        env:
+          TAG: ${{ needs.build_single_arch.outputs.tag }}
+        run: |
+          docker buildx imagetools create \
+            -t "ghcr.io/${GHCR_REPO}:${TAG}" \
+            "ghcr.io/${GHCR_REPO}:${TAG}-amd64" \
+            "ghcr.io/${GHCR_REPO}:${TAG}-arm64"
+
+      - name: Create & push manifest (latest)
+        if: needs.build_single_arch.outputs.push_latest == 'true'
+        run: |
+          docker buildx imagetools create \
+            -t "ghcr.io/${GHCR_REPO}:latest" \
+            "ghcr.io/${GHCR_REPO}:latest-amd64" \
+            "ghcr.io/${GHCR_REPO}:latest-arm64"
