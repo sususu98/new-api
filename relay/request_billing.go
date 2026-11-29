@@ -19,6 +19,10 @@ import (
 // provide the current request body through BodyStorage or BillingRequestInput;
 // channel retries retain the resulting billing session and pricing snapshot.
 func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info != nil && common.IsClaudeCountTokensPath(info.RequestURLPath) {
+		logger.LogInfo(c, common.LogText("skip billing for count_tokens request"))
+		return nil
+	}
 	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
 	if info.Request != nil && constant.CountToken {
 		meta = info.Request.GetTokenCountMeta()

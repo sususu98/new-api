@@ -324,3 +324,12 @@ func BuildURL(base string, endpoint string) string {
 	}
 	return u.ResolveReference(ref).String()
 }
+
+// IsClaudeCountTokensPath 判断是否为 Claude count_tokens 端点路径
+// 该端点为免费端点，不计费、不计入 RPM 统计
+// 支持规范化处理：去除查询参数、去除尾斜杠、忽略大小写
+func IsClaudeCountTokensPath(path string) bool {
+	pathOnly, _, _ := strings.Cut(path, "?")
+	pathOnly = strings.TrimRight(pathOnly, "/")
+	return strings.EqualFold(pathOnly, "/v1/messages/count_tokens")
+}
