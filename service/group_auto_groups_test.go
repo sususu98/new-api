@@ -70,3 +70,18 @@ func TestGetRequestAutoGroupsDoesNotFallBackAfterPermissionChange(t *testing.T) 
 
 	assert.Empty(t, groups)
 }
+
+func TestGetUserUsableGroupsAlignsAutoEntryWithSelectableAutoGroups(t *testing.T) {
+	configureRequestAutoGroupsTest(t)
+
+	// 1. User has a selectable auto group with configured ratio -> "auto" is advertised.
+	usable := GetUserUsableGroups("default")
+	assert.Contains(t, usable, "auto")
+
+	// 2. AutoGroups contains only a deprecated group missing from GroupRatio -> "auto" is omitted,
+	// even if UserUsableGroups carried a stale literal "auto" key.
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","legacy":"Legacy","auto":"Auto"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["legacy"]`))
+	assert.NotContains(t, GetUserUsableGroups("default"), "auto")
+}

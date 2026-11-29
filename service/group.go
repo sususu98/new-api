@@ -38,6 +38,21 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 			groupsCopy[userGroup] = "User group"
 		}
 	}
+	hasUsableAutoGroup := false
+	for _, autoGroup := range setting.GetAutoGroups() {
+		if autoGroup == "" || autoGroup == "auto" {
+			continue
+		}
+		if _, ok := groupsCopy[autoGroup]; ok && ratio_setting.ContainsGroupRatio(autoGroup) {
+			hasUsableAutoGroup = true
+			break
+		}
+	}
+	if hasUsableAutoGroup {
+		groupsCopy["auto"] = setting.GetUsableGroupDescription("auto")
+	} else {
+		delete(groupsCopy, "auto")
+	}
 	return groupsCopy
 }
 
