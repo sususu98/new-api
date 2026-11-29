@@ -356,6 +356,33 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 }
 
 func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, httpResp *http.Response, data []byte) *types.NewAPIError {
+	// count_tokens 端点单独处理
+	if common.IsClaudeCountTokensPath(info.RequestURLPath) {
+		var countTokensResp struct {
+			InputTokens *float64           `json:"input_tokens"`
+			Error       *types.ClaudeError `json:"error"`
+		}
+		if err := common.Unmarshal(data, &countTokensResp); err != nil {
+			common.SysError(fmt.Sprintf("count_tokens response unmarshal failed: %v", err))
+			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		if countTokensResp.Error != nil && countTokensResp.Error.Type != "" {
+			return types.WithClaudeError(*countTokensResp.Error, http.StatusInternalServerError)
+		}
+		if countTokensResp.InputTokens != nil {
+			if claudeInfo.Usage == nil {
+				claudeInfo.Usage = &dto.Usage{}
+			}
+			claudeInfo.Usage.PromptTokens = common.QuotaFromFloat(*countTokensResp.InputTokens)
+			claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens
+		} else {
+			common.SysError("count_tokens response missing input_tokens field")
+		}
+
+		service.IOCopyBytesGracefully(c, httpResp, data)
+		return nil
+	}
+
 	var claudeResponse dto.ClaudeResponse
 	err := common.Unmarshal(data, &claudeResponse)
 	if err != nil {
