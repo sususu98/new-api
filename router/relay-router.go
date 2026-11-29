@@ -154,6 +154,9 @@ func SetRelayRouter(router *gin.Engine) {
 		})
 
 		// gemini relay routes
+		httpRouter.POST("/interactions", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatGeminiInteractions)
+		})
 		httpRouter.POST("/engines/:model/embeddings", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatGemini)
 		})
@@ -215,6 +218,10 @@ func SetRelayRouter(router *gin.Engine) {
 	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
 	relayGeminiRouter.Use(middleware.Distribute())
 	{
+		// Gemini Interactions API 透传路径: /v1beta/interactions
+		relayGeminiRouter.POST("/interactions", func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatGeminiInteractions)
+		})
 		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}
 		relayGeminiRouter.POST("/models/*path", func(c *gin.Context) {
 			controller.Relay(c, types.RelayFormatGemini)

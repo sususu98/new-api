@@ -3,6 +3,7 @@ package helper
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -260,6 +261,18 @@ func explicitIntentFromRequest(req dto.Request) (reasoning.Intent, []types.Conve
 		return reasoning.FromClaude(r)
 	case *dto.GeminiChatRequest:
 		return reasoning.FromGemini(r)
+	case *dto.GeminiInteractionsRequest:
+		if r == nil || r.GenerationConfig == nil || strings.TrimSpace(r.GenerationConfig.ThinkingLevel) == "" {
+			return reasoning.Intent{}, nil, nil
+		}
+		effort, err := reasoning.ParseEffort(r.GenerationConfig.ThinkingLevel)
+		if err != nil {
+			return reasoning.Intent{}, nil, err
+		}
+		if effort == reasoning.EffortNone {
+			return reasoning.Intent{Mode: reasoning.ModeDisabled, Effort: reasoning.EffortNone, Source: reasoning.SourceExplicit}, nil, nil
+		}
+		return reasoning.Intent{Mode: reasoning.ModeEnabled, Effort: effort, Source: reasoning.SourceExplicit}, nil, nil
 	case *dto.GeneralOpenAIRequest:
 		return reasoning.FromOpenAIChat(r)
 	case *dto.OpenAIResponsesRequest:

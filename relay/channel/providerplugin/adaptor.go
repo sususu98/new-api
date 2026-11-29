@@ -282,11 +282,18 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // DoResponse relays the response as the route's handler does, then bills the
 // tool calls the plugin counted, which replace the handler's count of the
 // same tools.
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
-	usage, err := a.Adaptor.DoResponse(c, resp, info)
+func (a *Adaptor) ApplyBillableTools(info *relaycommon.RelayInfo) {
+	if info == nil {
+		return
+	}
 	for name, count := range a.tools {
 		info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
 	}
+}
+
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	usage, err := a.Adaptor.DoResponse(c, resp, info)
+	a.ApplyBillableTools(info)
 	return usage, err
 }
 

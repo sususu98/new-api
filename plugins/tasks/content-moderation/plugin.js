@@ -144,6 +144,7 @@ const MODERATION_PATH = "/v1/moderations";
 // utils.attachments.
 function textOf(content) {
   if (typeof content === "string") return content;
+  if (content && typeof content === "object" && !Array.isArray(content)) content = [content];
   if (!Array.isArray(content)) return "";
   const texts = [];
   for (const part of content) {
@@ -194,6 +195,19 @@ function userMessages(format, body) {
         body.contents.forEach((content, i) => {
           if (content && (content.role === undefined || content.role === "user")) push(textOf(content.parts), "/contents/" + i);
         });
+      }
+      break;
+    case "gemini_interactions":
+      if (typeof body.input === "string") push(body.input, "/input");
+      else if (Array.isArray(body.input)) {
+        body.input.forEach((item, i) => {
+          if (typeof item === "string") push(item, "/input/" + i);
+          else if (item && typeof item === "object" && (item.role === undefined || item.role === "user")) {
+            push(item.content !== undefined ? textOf(item.content) : textOf([item]), "/input/" + i);
+          }
+        });
+      } else if (body.input && typeof body.input === "object" && (body.input.role === undefined || body.input.role === "user")) {
+        push(body.input.content !== undefined ? textOf(body.input.content) : textOf([body.input]), "/input");
       }
       break;
     case "embedding":

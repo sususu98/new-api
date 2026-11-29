@@ -605,6 +605,9 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	if call.Stage == StageIngress {
 		// Routing, rate limits and the billing estimate already read them.
 		guarded := []string{"model", "stream"}
+		if call.Format == string(types.RelayFormatGeminiInteractions) {
+			guarded = append(guarded, "agent")
+		}
 		if call.Format == string(types.RelayFormatMjProxy) {
 			// A Midjourney submission's model derives from these.
 			guarded = append(guarded, "action", "customId", "content")

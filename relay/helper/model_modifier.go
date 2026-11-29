@@ -141,6 +141,10 @@ func extractTemperature(req dto.Request) (float64, bool) {
 		if request != nil && request.GenerationConfig.Temperature != nil {
 			return *request.GenerationConfig.Temperature, true
 		}
+	case *dto.GeminiInteractionsRequest:
+		if request != nil && request.GenerationConfig != nil && request.GenerationConfig.Temperature != nil {
+			return *request.GenerationConfig.Temperature, true
+		}
 	}
 	return 0, false
 }
@@ -161,6 +165,10 @@ func extractTopP(req dto.Request) (float64, bool) {
 		}
 	case *dto.GeminiChatRequest:
 		if request != nil && request.GenerationConfig.TopP != nil {
+			return *request.GenerationConfig.TopP, true
+		}
+	case *dto.GeminiInteractionsRequest:
+		if request != nil && request.GenerationConfig != nil && request.GenerationConfig.TopP != nil {
 			return *request.GenerationConfig.TopP, true
 		}
 	}
@@ -273,6 +281,35 @@ func applyModelControls(req dto.Request, parsed parsedModelModifiers) error {
 		}
 		if parsed.hasThinking {
 			request.GenerationConfig.ThinkingConfig = nil
+		}
+	case *dto.GeminiInteractionsRequest:
+		if parsed.hasTemperature || parsed.hasTopP || parsed.hasThinking {
+			if request.GenerationConfig == nil {
+				request.GenerationConfig = &dto.GeminiInteractionsGenerationConfig{}
+			}
+			request.ControlsModified = true
+		}
+		if parsed.hasTemperature {
+			request.GenerationConfig.Temperature = parsed.temperature
+		}
+		if parsed.hasTopP {
+			request.GenerationConfig.TopP = parsed.topP
+		}
+		if parsed.hasThinking {
+			switch {
+			case parsed.intent.Mode == reasoning.ModeDisabled || parsed.intent.Effort == reasoning.EffortNone:
+				request.GenerationConfig.ThinkingLevel = string(reasoning.EffortMinimal)
+			case parsed.intent.Effort == reasoning.EffortMax:
+				request.GenerationConfig.ThinkingLevel = string(reasoning.EffortHigh)
+			case parsed.intent.Effort != "":
+				request.GenerationConfig.ThinkingLevel = string(parsed.intent.Effort)
+			case parsed.intent.BudgetTokens != nil:
+				eff := reasoning.EffortFromBudget(*parsed.intent.BudgetTokens)
+				if eff == reasoning.EffortNone {
+					eff = reasoning.EffortMinimal
+				}
+				request.GenerationConfig.ThinkingLevel = string(eff)
+			}
 		}
 	}
 	return nil

@@ -264,6 +264,8 @@ func appendRequestConversionChain(relayInfo *relaycommon.RelayInfo, other *model
 			chain = append(chain, "Claude Messages")
 		case types.RelayFormatGemini:
 			chain = append(chain, "Google Gemini")
+		case types.RelayFormatGeminiInteractions:
+			chain = append(chain, "Google Gemini Interactions")
 		case types.RelayFormatOpenAIResponses:
 			chain = append(chain, "OpenAI Responses")
 		default:

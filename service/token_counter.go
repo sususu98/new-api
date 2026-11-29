@@ -112,7 +112,7 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 
 	shouldFetchFiles := true
 
-	if info.RelayFormat == types.RelayFormatGemini {
+	if info.RelayFormat == types.RelayFormatGemini || info.RelayFormat == types.RelayFormatGeminiInteractions {
 		shouldFetchFiles = false
 	}
 

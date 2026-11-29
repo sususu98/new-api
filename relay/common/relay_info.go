@@ -556,6 +556,16 @@ func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {
 	return info
 }
 
+func GenRelayInfoGeminiInteractions(c *gin.Context, request *dto.GeminiInteractionsRequest) *RelayInfo {
+	info := genBaseRelayInfo(c, request)
+	if info.RelayMode == relayconstant.RelayModeUnknown {
+		info.RelayMode = relayconstant.RelayModeGeminiInteractions
+	}
+	info.RelayFormat = types.RelayFormatGeminiInteractions
+	info.ShouldIncludeUsage = false
+	return info
+}
+
 func GenRelayInfoImage(c *gin.Context, request dto.Request) *RelayInfo {
 	info := genBaseRelayInfo(c, request)
 	info.RelayFormat = types.RelayFormatOpenAIImage
@@ -589,6 +599,13 @@ func reasoningEffortFromRequest(request dto.Request) string {
 	case *dto.ClaudeRequest:
 		if req != nil {
 			effort = req.GetEfforts()
+		}
+	case *dto.GeminiInteractionsRequest:
+		if req != nil && req.GenerationConfig != nil {
+			effort = req.GenerationConfig.ThinkingLevel
+			if canonical, err := kitreasoning.ParseEffort(effort); err == nil {
+				effort = string(canonical)
+			}
 		}
 	case *dto.GeminiChatRequest:
 		if req != nil && req.GenerationConfig.ThinkingConfig != nil {
@@ -734,6 +751,12 @@ func GenRelayInfo(c *gin.Context, relayFormat types.RelayFormat, request dto.Req
 		err = errors.New("request is not a RerankRequest")
 	case types.RelayFormatGemini:
 		info = GenRelayInfoGemini(c, request)
+	case types.RelayFormatGeminiInteractions:
+		if req, ok := request.(*dto.GeminiInteractionsRequest); ok {
+			info = GenRelayInfoGeminiInteractions(c, req)
+			break
+		}
+		err = errors.New("request is not a GeminiInteractionsRequest")
 	case types.RelayFormatEmbedding:
 		info = GenRelayInfoEmbedding(c, request)
 	case types.RelayFormatOpenAIResponses:

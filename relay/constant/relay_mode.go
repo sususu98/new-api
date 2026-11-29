@@ -52,6 +52,8 @@ const (
 
 	RelayModeToolsSearch
 	RelayModeToolsFetch
+
+	RelayModeGeminiInteractions
 )
 
 func Path2RelayMode(path string) int {
@@ -92,6 +94,8 @@ func Path2RelayMode(path string) int {
 		relayMode = RelayModeRerank
 	} else if strings.HasPrefix(path, "/v1/realtime") {
 		relayMode = RelayModeRealtime
+	} else if pathWithoutQuery, _, _ := strings.Cut(path, "?"); pathWithoutQuery == "/v1beta/interactions" || pathWithoutQuery == "/v1/interactions" {
+		relayMode = RelayModeGeminiInteractions
 	} else if strings.HasPrefix(path, "/v1beta/models") || strings.HasPrefix(path, "/v1/models") {
 		relayMode = RelayModeGemini
 	} else if strings.HasPrefix(path, "/mj") {
