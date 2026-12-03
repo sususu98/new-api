@@ -37,6 +37,13 @@ func NotifyUpstreamModelUpdateWatchers(render func(lang string) (subject string,
 	common.SysLog(common.LogText("upstream model update notifications sent: %d", sentCount))
 }
 
+// NotifyRootUsers sends a notice through each enabled root user's saved channel.
+func NotifyRootUsers(notifyType string, render func(lang string) (subject, content string)) int {
+	return notifyAdmins(notifyType, func(role int, _ dto.UserSetting) bool {
+		return role == common.RoleRootUser
+	}, render)
+}
+
 // notifyAdmins sends a notice to each enabled administrator for whom receives
 // returns true, and returns how many notices it sent.
 func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSetting) bool, render func(lang string) (subject string, content string)) int {
@@ -56,16 +63,24 @@ func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSet
 			continue
 		}
 		subject, content := render(userSetting.Language)
-		if err := NotifyUser(user.Id, user.Email, userSetting, dto.NewNotify(notifyType, subject, content, nil)); err != nil {
+		sent, err := deliverUserNotice(user.Id, user.Email, userSetting, dto.NewNotify(notifyType, subject, content, nil))
+		if err != nil {
 			common.SysLog(common.LogText("failed to send notice %s to user %d: %s", notifyType, user.Id, err.Error()))
 			continue
 		}
-		sentCount++
+		if sent {
+			sentCount++
+		}
 	}
 	return sentCount
 }
 
 func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data dto.Notify) error {
+	_, err := deliverUserNotice(userId, userEmail, userSetting, data)
+	return err
+}
+
+func deliverUserNotice(userId int, userEmail string, userSetting dto.UserSetting, data dto.Notify) (bool, error) {
 	notifyType := userSetting.NotifyType
 	if notifyType == "" {
 		notifyType = dto.NotifyTypeEmail
@@ -75,10 +90,10 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 	canSend, err := CheckNotificationLimit(userId, data.Type)
 	if err != nil {
 		common.SysLog(common.LogText("failed to check notification limit: %s", err.Error()))
-		return err
+		return false, err
 	}
 	if !canSend {
-		return fmt.Errorf("notification limit exceeded for user %d with type %s", userId, notifyType)
+		return false, fmt.Errorf("notification limit exceeded for user %d with type %s", userId, notifyType)
 	}
 
 	switch notifyType {
@@ -90,36 +105,38 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 		}
 		if emailToUse == "" {
 			common.SysLog(common.LogText("user %d has no email, skip sending email", userId))
-			return nil
+			return false, nil
 		}
-		return sendEmailNotify(emailToUse, data)
+		err = sendEmailNotify(emailToUse, data)
 	case dto.NotifyTypeWebhook:
 		webhookURLStr := userSetting.WebhookUrl
 		if webhookURLStr == "" {
 			common.SysLog(common.LogText("user %d has no webhook url, skip sending webhook", userId))
-			return nil
+			return false, nil
 		}
 
 		// 获取 webhook secret
 		webhookSecret := userSetting.WebhookSecret
-		return SendWebhookNotify(webhookURLStr, webhookSecret, data)
+		err = SendWebhookNotify(webhookURLStr, webhookSecret, data)
 	case dto.NotifyTypeBark:
 		barkURL := userSetting.BarkUrl
 		if barkURL == "" {
 			common.SysLog(common.LogText("user %d has no bark url, skip sending bark", userId))
-			return nil
+			return false, nil
 		}
-		return sendBarkNotify(barkURL, data)
+		err = sendBarkNotify(barkURL, data)
 	case dto.NotifyTypeGotify:
 		gotifyUrl := userSetting.GotifyUrl
 		gotifyToken := userSetting.GotifyToken
 		if gotifyUrl == "" || gotifyToken == "" {
 			common.SysLog(common.LogText("user %d has no gotify url or token, skip sending gotify", userId))
-			return nil
+			return false, nil
 		}
-		return sendGotifyNotify(gotifyUrl, gotifyToken, userSetting.GotifyPriority, data)
+		err = sendGotifyNotify(gotifyUrl, gotifyToken, userSetting.GotifyPriority, data)
+	default:
+		return false, nil
 	}
-	return nil
+	return err == nil, err
 }
 
 func sendEmailNotify(userEmail string, data dto.Notify) error {

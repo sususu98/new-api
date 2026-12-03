@@ -99,3 +99,6 @@ channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
 channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
+model_square.promotion_ended_subject: "模型限時活動已結束"
+model_square.promotion_ended: "{{.Models}} 的限時活動已結束，請在模型廣場設定中核對價格。"
+model_square.promotion_still_discounted: "以下模型的基本價格仍低於官方價：{{.Models}}。"

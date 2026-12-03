@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
@@ -758,6 +759,61 @@ func TestPricingShowsLimitedTimeOffersOnlyBesideActiveDiscounts(t *testing.T) {
 	assert.Nil(t, hidden[0].OfficialDiscount)
 	assert.Zero(t, hidden[0].PromotionEndsAt, "no offer is sent while discount badges are off")
 	assert.Same(t, discount, pricing[0].OfficialDiscount, "the shared pricing cache is not changed")
+}
+
+func TestModelPromotionEndNotice(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			square := operation_setting.GetModelSquareSetting()
+			previous := *square
+			refs := reference_pricing_setting.ToJSONString()
+			t.Cleanup(func() {
+				*square = previous
+				require.NoError(t, reference_pricing_setting.UpdateByJSONString(refs))
+				model.InvalidatePricingCache()
+			})
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"expired-model":0.5}`))
+			require.NoError(t, reference_pricing_setting.UpdateByJSONString(`{"expired-model":{"model_price":1}}`))
+			require.NoError(t, db.Create(&model.Ability{Model: "expired-model", Group: "default", ChannelId: 1, Enabled: true}).Error)
+			model.InvalidatePricingCache()
+			require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.PromotionEndsAtKey: `{"expired-model":100,"future-model":200}`}))
+			calls := 0
+			delivered := 0
+			notify := func(kind string, render func(string) (string, string)) int {
+				calls++
+				assert.Equal(t, model.SystemTaskTypePromotionNotice, kind)
+				title, body := render("en")
+				assert.Equal(t, "Model offers have ended", title)
+				assert.Contains(t, body, "base price is still below the official price for expired-model")
+				assert.NotContains(t, body, "future-model")
+				return delivered
+			}
+			ctx := t.Context()
+			_, err := notifyEndedModelPromotions(ctx, 99, notify)
+			require.NoError(t, err)
+			_, err = notifyEndedModelPromotions(ctx, 100, notify)
+			require.Error(t, err)
+			delivered = 1
+			names, err := notifyEndedModelPromotions(ctx, 101, notify)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"expired-model"}, names)
+			names, err = notifyEndedModelPromotions(ctx, 102, notify)
+			require.NoError(t, err)
+			assert.Empty(t, names)
+			require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.PromotionEndsAtKey: `{"expired-model":150,"future-model":200}`}))
+			names, err = notifyEndedModelPromotions(ctx, 150, notify)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"expired-model"}, names)
+			assert.Equal(t, 3, calls)
+			assert.Equal(t, 0.5, pricingByModelName(model.GetPricing())["expired-model"].ModelPrice)
+		})
+	}
 }
 
 func TestModelReferencePricingAdminPreview(t *testing.T) {

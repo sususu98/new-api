@@ -98,3 +98,6 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
+model_square.promotion_ended_subject: "Model offers have ended"
+model_square.promotion_ended: "The limited-time offers for {{.Models}} have ended. Review their prices in the model square settings."
+model_square.promotion_still_discounted: "The base price is still below the official price for {{.Models}}."

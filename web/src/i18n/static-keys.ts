@@ -428,6 +428,8 @@ export const STATIC_I18N_KEYS = [
   'All Status',
   'All Sync Status',
   'Official Sync',
+  'Official price refresh',
+  'Model offer end notice',
   'No Sync',
   'Usage-based',
   'Per-call',

@@ -99,3 +99,6 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+model_square.promotion_ended_subject: "模型限时活动已结束"
+model_square.promotion_ended: "{{.Models}} 的限时活动已结束，请在模型广场设置中核对价格。"
+model_square.promotion_still_discounted: "以下模型的基础价仍低于官方价：{{.Models}}。"

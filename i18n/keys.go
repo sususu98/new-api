@@ -98,6 +98,9 @@ const (
 	MsgNotifyQuotaLowBark              = "notify.quota_low_bark"
 	MsgNotifyQuotaLowGotify            = "notify.quota_low_gotify"
 	MsgNotifyQuotaLowEmail             = "notify.quota_low_email"
+	MsgPromotionEndedSubject           = "model_square.promotion_ended_subject"
+	MsgPromotionEnded                  = "model_square.promotion_ended"
+	MsgPromotionStillDiscounted        = "model_square.promotion_still_discounted"
 )
 
 // Channel notices sent to administrators who receive them and to model update
