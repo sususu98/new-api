@@ -49,11 +49,12 @@ import { cn } from '@/lib/utils'
 import {
   getSortLabels,
   MODEL_ORDER_SORTS,
+  SORT_OPTIONS,
   type SortOption,
   type ViewMode,
 } from '../constants'
 import type { PricingModel, PricingVendor, TokenUnit } from '../types'
-import { PricingSidebar } from './pricing-sidebar'
+import { PricingSidebar, type PricingSidebarProps } from './pricing-sidebar'
 
 export interface PricingToolbarProps {
   filteredCount: number
@@ -84,13 +85,17 @@ export interface PricingToolbarProps {
   hasActiveFilters: boolean
   activeFilterCount: number
   onClearFilters: () => void
+  /** Discount filter and sort, offered while discount badges are enabled. */
+  discount?: PricingSidebarProps['discount']
 }
 
 export function PricingToolbar(props: PricingToolbarProps) {
   const { t } = useTranslation()
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
   const sortLabels = getSortLabels(t)
-  const sortEntries = Object.entries(sortLabels)
+  const sortEntries = Object.entries(sortLabels).filter(
+    ([value]) => props.discount || value !== SORT_OPTIONS.DISCOUNT
+  )
   const sortGroups = [
     {
       id: 'order',
@@ -243,6 +248,7 @@ export function PricingToolbar(props: PricingToolbarProps) {
               models={props.models}
               hasActiveFilters={props.hasActiveFilters}
               onClearFilters={props.onClearFilters}
+              discount={props.discount}
               className='border-0 bg-transparent p-0 shadow-none'
             />
           </div>

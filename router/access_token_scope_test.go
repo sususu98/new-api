@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/reference_pricing_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -146,6 +147,19 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	}
 }
 
+func dashboardTestAccessToken(t *testing.T, name, scope string, role int) string {
+	t.Helper()
+	user := model.User{Username: name, AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	token := model.UserAccessToken{Name: name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, token.SetScopes([]string{scope}))
+	require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+	return raw
+}
+
 func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}))
@@ -163,20 +177,50 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/data/perf-metrics/summary", nil)
 			if tc.role != 0 {
-				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
-				require.NoError(t, model.DB.Create(&user).Error)
-				suffix, err := common.GenerateRandomCharsKey(43)
-				require.NoError(t, err)
-				raw := model.AccessTokenPrefix + suffix
-				token := model.UserAccessToken{Name: tc.name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
-				require.NoError(t, token.SetScopes([]string{tc.scope}))
-				require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+				raw := dashboardTestAccessToken(t, tc.name, tc.scope, tc.role)
 				req.Header.Set("Authorization", "Bearer "+raw)
 			}
 			recorder := httptest.NewRecorder()
 			engine.ServeHTTP(recorder, req)
 			assert.Equal(t, tc.want, recorder.Code)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+		})
+	}
+}
+
+func TestOfficialPriceRoutesRequireRootAndOptionScope(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}))
+	previous := reference_pricing_setting.ToJSONString()
+	t.Cleanup(func() { require.NoError(t, reference_pricing_setting.UpdateByJSONString(previous)) })
+	require.NoError(t, reference_pricing_setting.UpdateByJSONString("{}"))
+	engine := gin.New()
+	SetApiRouter(engine)
+	const path = "/api/option/model_reference_pricing"
+	rootRead := dashboardTestAccessToken(t, "price-reader", "option:read", common.RoleRootUser)
+	rootWrite := dashboardTestAccessToken(t, "price-writer", "option:write", common.RoleRootUser)
+	adminWrite := dashboardTestAccessToken(t, "price-admin", "option:write", common.RoleAdminUser)
+	for _, tc := range []struct {
+		name, method, path, token string
+		want                      int
+	}{
+		{"guest cannot read", http.MethodGet, path, "", http.StatusUnauthorized},
+		{"admin cannot refresh", http.MethodPost, path + "/refresh", adminWrite, http.StatusForbidden},
+		{"root can read", http.MethodGet, path, rootRead, http.StatusOK},
+		{"reader cannot edit", http.MethodPatch, path, rootRead, http.StatusForbidden},
+		{"reader cannot refresh", http.MethodPost, path + "/refresh", rootRead, http.StatusForbidden},
+		// An authorized empty edit reaches the controller's payload validation.
+		{"writer can submit an edit", http.MethodPatch, path, rootWrite, http.StatusBadRequest},
+		{"writer can refresh", http.MethodPost, path + "/refresh", rootWrite, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, req)
+			assert.Equal(t, tc.want, response.Code, response.Body.String())
 		})
 	}
 }

@@ -111,12 +111,14 @@ func usesRequestProbe(node ast.Node) bool {
 }
 
 type cachedEntry struct {
-	prog          *vm.Program
-	usedVars      map[string]bool
-	usedUsageKeys map[string]bool
-	requestRules  []RequestRuleTrace
-	version       int
-	fixedPricing  bool
+	comparisonOnce sync.Once
+	comparison     *PriceComparison
+	prog           *vm.Program
+	usedVars       map[string]bool
+	usedUsageKeys  map[string]bool
+	requestRules   []RequestRuleTrace
+	version        int
+	fixedPricing   bool
 }
 
 var (

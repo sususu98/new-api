@@ -29,6 +29,7 @@ export const SORT_OPTIONS = {
   RECOMMENDED: 'recommended',
   MOST_REQUESTS: 'requests',
   MOST_TOKENS: 'tokens',
+  DISCOUNT: 'discount',
   NAME: 'name',
   INPUT_PRICE_LOW: 'input-price-low',
   INPUT_PRICE_HIGH: 'input-price-high',
@@ -52,6 +53,7 @@ export function getSortLabels(t: TFunction): Record<SortOption, string> {
     [SORT_OPTIONS.RECOMMENDED]: t('Recommended'),
     [SORT_OPTIONS.MOST_REQUESTS]: t('Most requests'),
     [SORT_OPTIONS.MOST_TOKENS]: t('Most tokens'),
+    [SORT_OPTIONS.DISCOUNT]: t('Biggest discount'),
     [SORT_OPTIONS.NAME]: t('Name'),
     [SORT_OPTIONS.INPUT_PRICE_LOW]: t('Input Price: Low to High'),
     [SORT_OPTIONS.INPUT_PRICE_HIGH]: t('Input Price: High to Low'),
@@ -64,6 +66,9 @@ export function getSortLabels(t: TFunction): Record<SortOption, string> {
 
 /** Filter values */
 export const FILTER_ALL = 'all'
+
+/** Shows only models priced below their official price. */
+export const DISCOUNTED_FILTER = 'discounted'
 
 /** Quota type options */
 export const QUOTA_TYPES = {

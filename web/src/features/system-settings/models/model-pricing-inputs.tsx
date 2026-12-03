@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useId } from 'react'
+import { useId, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { InputGroup, InputGroupAddon } from '@/components/ui/input-group'
@@ -37,9 +37,12 @@ export function PriceInput(props: {
   id?: string
   'aria-label'?: string
   'aria-describedby'?: string
+  'aria-invalid'?: boolean
   value: string
   placeholder?: string
   disabled?: boolean
+  /** Defaults to the price per 1M tokens. */
+  unitLabel?: ReactNode
   onChange: (value: string) => void
 }) {
   return (
@@ -53,6 +56,7 @@ export function PriceInput(props: {
         id={props.id}
         aria-label={props['aria-label']}
         aria-describedby={props['aria-describedby']}
+        aria-invalid={props['aria-invalid'] || undefined}
         inputMode='decimal'
         value={props.value}
         placeholder={props.placeholder}
@@ -60,7 +64,8 @@ export function PriceInput(props: {
         onChange={props.onChange}
       />
       <InputGroupAddon align='inline-end'>
-        {(props.currency ?? USD_PRICING_CURRENCY).symbol}/1M
+        {props.unitLabel ??
+          `${(props.currency ?? USD_PRICING_CURRENCY).symbol}/1M`}
       </InputGroupAddon>
     </InputGroup>
   )

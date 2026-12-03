@@ -26,7 +26,7 @@ import { useBillingTime } from '../hooks/use-billing-time'
 import {
   getDynamicDisplayGroupRatio,
   getDynamicPricingSummary,
-  isUnconfiguredTaskUsageModel,
+  isPricingUnconfigured,
 } from '../lib/dynamic-price'
 import { isTokenBasedModel } from '../lib/model-helpers'
 import { withBasePricing } from '../lib/plugin-pricing'
@@ -119,7 +119,7 @@ export function CachedPriceCell(props: {
     )
   }
 
-  if (isUnconfiguredTaskUsageModel(model)) {
+  if (isPricingUnconfigured(model)) {
     return <span className='text-muted-foreground/30 text-xs'>—</span>
   }
 

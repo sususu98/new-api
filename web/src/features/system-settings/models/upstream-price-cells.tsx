@@ -181,11 +181,12 @@ export function SyncSourcePriceCell(props: {
   const model = props.row.model
   const values = props.row.prices.upstreams[props.source]
   if (!values) return <span className='text-muted-foreground'>—</span>
+  const referenceOnly = Boolean(props.row.prices.reference_only?.[props.source])
   const selected = context.selectedSources[model] === props.source
   const mode = selected ? (context.adjustments[model] ?? 'keep') : 'keep'
   const result = selected ? context.adjustedPrices[model] : undefined
   const same = sameSyncPrice(values, props.row.prices.current)
-  const canSelect = !same || context.showUnchanged || selected
+  const canSelect = referenceOnly || !same || context.showUnchanged || selected
   const confident = Object.values(props.row.differences ?? {}).every(
     (diff) => diff?.confidence?.[props.source] !== false
   )
@@ -218,6 +219,14 @@ export function SyncSourcePriceCell(props: {
                 : context.onUnselectPrices([model])
             }
           />
+          {referenceOnly && (
+            <StatusBadge
+              label={t('Reference price only')}
+              variant='neutral'
+              size='sm'
+              copyable={false}
+            />
+          )}
           {!confident && (
             <StatusBadge
               label={t('Verify upstream pricing')}
@@ -235,7 +244,7 @@ export function SyncSourcePriceCell(props: {
             compareTo={props.row.prices.current}
           />
         </div>
-        {canSelect && context.onAdjustPrices && (
+        {canSelect && !referenceOnly && context.onAdjustPrices && (
           <PriceAdjustmentSelect
             compact
             value={mode}

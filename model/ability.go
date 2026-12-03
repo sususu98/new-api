@@ -60,10 +60,14 @@ func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error)
 }
 
 func GetEnabledModels() []string {
-	var models []string
-	// Find distinct models
-	DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models)
+	models, _ := enabledModels()
 	return models
+}
+
+func enabledModels() ([]string, error) {
+	var models []string
+	err := DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models).Error
+	return models, err
 }
 
 func GetAllEnableAbilities() []Ability {

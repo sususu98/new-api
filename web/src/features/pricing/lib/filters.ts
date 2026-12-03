@@ -20,6 +20,7 @@ import {
   SORT_OPTIONS,
   MODEL_ORDER_SORTS,
   FILTER_ALL,
+  DISCOUNTED_FILTER,
   QUOTA_TYPES,
   QUOTA_TYPE_VALUES,
   ENDPOINT_TYPES,
@@ -29,11 +30,12 @@ import {
 import type { ModelOrder, PricingModel } from '../types'
 import { compileBillingExpression } from './billing-expression/parser'
 import { visitExpression } from './billing-expression/types'
+import { getDisplayDiscount, type DisplayDiscountOptions } from './discount'
 import {
   getCardExamplePrice,
   getDynamicPricingSummary,
   hasTaskUsageSchema,
-  isUnconfiguredTaskUsageModel,
+  isPricingUnconfigured,
 } from './dynamic-price'
 import { isTokenBasedModel } from './model-helpers'
 import { withBasePricing } from './plugin-pricing'
@@ -91,6 +93,7 @@ export function getModelQuotaType(
   const model = withBasePricing(listedModel)
   // Task-usage models retain their own category.
   if (hasTaskUsageSchema(model)) return QUOTA_TYPES.TASK
+  if (isPricingUnconfigured(model)) return undefined
 
   if (model.billing_mode === 'tiered_expr' && model.billing_expr) {
     const compiled = compileBillingExpression(model.billing_expr)
@@ -132,6 +135,15 @@ export function filterByQuotaType(
 /**
  * Filter models by endpoint type
  */
+export function filterByDiscount(
+  models: PricingModel[],
+  discount: string,
+  options: DisplayDiscountOptions
+): PricingModel[] {
+  if (discount !== DISCOUNTED_FILTER) return models
+  return models.filter((model) => getDisplayDiscount(model, options) !== null)
+}
+
 export function filterByEndpointType(
   models: PricingModel[],
   endpointType: string
@@ -165,6 +177,7 @@ function getSortPrice(
   kind: SortPriceKind
 ): number | undefined {
   const model = withBasePricing(listedModel)
+  if (isPricingUnconfigured(model)) return undefined
   if (kind === 'request') {
     const example = getCardExamplePrice(model, { tokenUnit: 'M' })
     if (example) return example.total
@@ -184,9 +197,7 @@ function getSortPrice(
       (entry) => entry.field === field && entry.unit === 'token'
     )?.value
   }
-  if (!isTokenBasedModel(model) || isUnconfiguredTaskUsageModel(model)) {
-    return undefined
-  }
+  if (!isTokenBasedModel(model)) return undefined
   return calculateTokenPrice(model, kind, 1)
 }
 
@@ -212,29 +223,51 @@ export function compareModelUsage(
 /**
  * Sort models by specified option
  */
+/**
+ * Sort by a value computed once per model; models without the value stay last
+ * in both directions.
+ */
+function sortByValue(
+  models: PricingModel[],
+  getValue: (model: PricingModel) => number | undefined,
+  dir: 1 | -1
+): PricingModel[] {
+  const values = new Map(models.map((m) => [m, getValue(m)]))
+  return models.sort((a, b) => {
+    const valueA = values.get(a)
+    const valueB = values.get(b)
+    if (valueA === undefined || valueB === undefined) {
+      return Number(valueA === undefined) - Number(valueB === undefined)
+    }
+    return dir * (valueA - valueB)
+  })
+}
+
 export function sortModels(
   models: PricingModel[],
   sortBy: string,
-  modelOrder?: ModelOrder
+  modelOrder?: ModelOrder,
+  discountOptions: DisplayDiscountOptions = {}
 ): PricingModel[] {
   const sorted = [...models]
 
   const priceSort = PRICE_SORTS[sortBy as SortOption]
   if (priceSort) {
     // Extracting the price parses the billing expression, so compute once
-    const price = new Map(
-      sorted.map((m) => [m, getSortPrice(m, priceSort.kind)])
+    return sortByValue(
+      sorted,
+      (model) => getSortPrice(model, priceSort.kind),
+      priceSort.dir
     )
-    // Models without this kind of price stay last in both directions
-    sorted.sort((a, b) => {
-      const priceA = price.get(a)
-      const priceB = price.get(b)
-      if (priceA === undefined || priceB === undefined) {
-        return Number(priceA === undefined) - Number(priceB === undefined)
-      }
-      return priceSort.dir * (priceA - priceB)
-    })
-    return sorted
+  }
+
+  if (sortBy === SORT_OPTIONS.DISCOUNT) {
+    // The lowest share of the official price is the biggest discount
+    return sortByValue(
+      sorted,
+      (model) => getDisplayDiscount(model, discountOptions)?.ratio,
+      1
+    )
   }
 
   if (MODEL_ORDER_SORTS.has(sortBy)) {
@@ -270,17 +303,31 @@ export function filterAndSortModels(
     quotaType: string
     endpointType: string
     tag: string
+    discount?: string
     sortBy: string
     modelOrder?: ModelOrder
+    /** How prices are displayed, for discount filtering and sorting. */
+    discountOptions?: DisplayDiscountOptions
   }
 ): PricingModel[] {
+  const discountOptions = filters.discountOptions ?? {}
   let result = filterBySearch(models, filters.search)
   result = filterByVendor(result, filters.vendor)
   result = filterByGroup(result, filters.group)
   result = filterByQuotaType(result, filters.quotaType)
   result = filterByEndpointType(result, filters.endpointType)
   result = filterByTag(result, filters.tag)
-  result = sortModels(result, filters.sortBy, filters.modelOrder)
+  result = filterByDiscount(
+    result,
+    filters.discount ?? FILTER_ALL,
+    discountOptions
+  )
+  result = sortModels(
+    result,
+    filters.sortBy,
+    filters.modelOrder,
+    discountOptions
+  )
 
   return result
 }

@@ -44,6 +44,7 @@ export function usePricingData(enabled = true) {
     [status?.usd_exchange_rate, priceRate]
   )
 
+  const quotaPerUnit = data?.quota_per_unit ?? status?.quota_per_unit
   const models = useMemo(() => {
     if (!data?.data || !data?.vendors) return []
 
@@ -59,10 +60,12 @@ export function usePricingData(enabled = true) {
         vendor_name: vendor?.name,
         vendor_icon: vendor?.icon,
         vendor_description: vendor?.description,
+        quota_per_unit: quotaPerUnit,
         group_ratio: data.group_ratio,
+        discount_badge_threshold: data.discount_badge_threshold,
       }
     })
-  }, [data])
+  }, [data, quotaPerUnit])
 
   return {
     models,

@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -981,6 +982,22 @@ func TestTimeFunctions_NightDiscountPattern(t *testing.T) {
 	// Base = 1000*2 + 500*10 = 7000; multiplier is either 0.5 or 1 depending on current UTC hour
 	if cost != 7000 && cost != 3500 {
 		t.Errorf("cost = %f, want 7000 or 3500", cost)
+	}
+}
+
+func TestTimeFunctionsReadTheGivenTimeInItsTimezone(t *testing.T) {
+	exprStr := `tier("default", p * 2 + c * 10) * (hour("Asia/Shanghai") >= 21 || hour("Asia/Shanghai") < 6 ? 0.5 : 1)`
+	params := billingexpr.TokenParams{P: 1000, C: 500}
+	for _, tc := range []struct {
+		at   time.Time
+		cost float64
+	}{
+		{time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC), 3500}, // 22:00 in Shanghai
+		{time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC), 7000},  // 12:00 in Shanghai
+	} {
+		cost, _, err := billingexpr.RunExprWithRequest(exprStr, params, billingexpr.RequestInput{At: tc.at})
+		require.NoError(t, err)
+		assert.Equal(t, tc.cost, cost, tc.at)
 	}
 }
 

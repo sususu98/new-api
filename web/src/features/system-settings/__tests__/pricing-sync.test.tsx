@@ -28,6 +28,7 @@ import {
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
 import { useState } from 'react'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -733,7 +734,8 @@ async function renderAdjustmentSync(
       },
     },
     c: { current: {}, upstreams: { 'Upstream(7)': { model_price: 21 } } },
-  }
+  },
+  includePreset = false
 ) {
   useSystemConfigStore.getState().setConfig({
     currency: {
@@ -755,6 +757,9 @@ async function renderAdjustmentSync(
                 type: 1,
                 status: 1,
               },
+              ...(includePreset
+                ? [{ id: -100, name: '官方倍率预设', type: 1, status: 1 }]
+                : []),
             ]
           : {
               entries: [],
@@ -779,7 +784,7 @@ async function renderAdjustmentSync(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
-  render(
+  const view = render(
     <QueryClientProvider client={client}>
       <UpstreamRatioSync />
     </QueryClientProvider>
@@ -789,13 +794,18 @@ async function renderAdjustmentSync(
   await user.click(
     await screen.findByRole('checkbox', { name: 'Select Upstream' })
   )
+  if (includePreset) {
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Select Official pricing preset' })
+    )
+  }
   await user.click(screen.getByRole('button', { name: 'Confirm Selection' }))
   await waitFor(() =>
     expect(
       screen.queryByText('Fetching upstream prices...')
     ).not.toBeInTheDocument()
   )
-  return { user, patch }
+  return { user, patch, client, unmount: view.unmount }
 }
 
 it('applies bulk changes only to existing selections, allows row overrides and saves the frozen preview', async () => {
@@ -1251,15 +1261,13 @@ it('disables both batch shortcuts when the configured exchange rate becomes inva
     })
   )
   await act(async () =>
-    useSystemConfigStore
-      .getState()
-      .setConfig({
-        currency: {
-          ...DEFAULT_CURRENCY_CONFIG,
-          quotaDisplayType: 'CNY',
-          usdExchangeRate: 0,
-        },
-      })
+    useSystemConfigStore.getState().setConfig({
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: 'CNY',
+        usdExchangeRate: 0,
+      },
+    })
   )
   expect(
     screen.getByRole('button', { name: /Multiply by exchange rate/ })
@@ -1267,4 +1275,351 @@ it('disables both batch shortcuts when the configured exchange rate becomes inva
   expect(
     screen.getByRole('button', { name: /Divide by exchange rate/ })
   ).toBeDisabled()
+})
+
+it('records the unadjusted source price as the official reference only when the option is checked', async () => {
+  const { user, patch } = await renderAdjustmentSync(
+    {
+      b: {
+        current: {},
+        upstreams: {
+          '官方倍率预设(-100)': {
+            model_ratio: 3.5,
+            completion_ratio: 4,
+            cache_ratio: 0,
+          },
+        },
+      },
+    },
+    true
+  )
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for b from Official pricing preset',
+    })
+  )
+  await user.click(
+    screen.getByRole('combobox', { name: 'Set selected prices' })
+  )
+  await user.click(
+    screen.getByRole('option', { name: 'Divide by exchange rate (÷ 7)' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Apply Sync' }))
+  const dialog = screen.getByRole('alertdialog', {
+    name: 'Preview price changes',
+  })
+  const record = within(dialog).getByRole('checkbox', {
+    name: /Also record the source prices as official reference prices/,
+  })
+  expect(record).toBeChecked()
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Confirm Changes' })
+  )
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith('/api/option/model_reference_pricing', {
+      set: {
+        b: {
+          source: '官方倍率预设(-100)',
+          model_ratio: 3.5,
+          completion_ratio: 4,
+          cache_ratio: 0,
+        },
+      },
+    })
+  )
+  expect(patch).toHaveBeenCalledWith('/api/option/model_pricing', {
+    changes: [
+      {
+        model_name: 'b',
+        expected_version: 'empty',
+        pricing: {
+          'billing_setting.billing_mode': 'ratio',
+          ModelRatio: 0.5,
+          CompletionRatio: 4,
+          CacheRatio: 0,
+        },
+      },
+    ],
+  })
+})
+
+it('saves only preset quotes from a mixed selection without changing site prices', async () => {
+  const { user, patch } = await renderAdjustmentSync(
+    {
+      a: { current: {}, upstreams: { 'Upstream(7)': { model_price: 7 } } },
+      b: {
+        current: {},
+        upstreams: { '官方倍率预设(-100)': { model_price: 3 } },
+      },
+    },
+    true
+  )
+  const warning = vi.spyOn(toast, 'warning')
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for a from Upstream(7)',
+    })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Save as official prices only' })
+  )
+  expect(patch).not.toHaveBeenCalled()
+  expect(warning).toHaveBeenCalledWith(
+    'Official prices can only be imported from the official pricing presets'
+  )
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Select price for b from Official pricing preset',
+    })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Save as official prices only' })
+  )
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith('/api/option/model_reference_pricing', {
+      set: { b: { source: '官方倍率预设(-100)', model_price: 3 } },
+    })
+  )
+  expect(patch).toHaveBeenCalledOnce()
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+})
+
+it('retries failed official quotes at their original prices without resubmitting the saved site prices', async () => {
+  const { user, patch } = await renderAdjustmentSync(
+    {
+      alpha: {
+        current: {},
+        upstreams: { '官方倍率预设(-100)': { model_price: 7 } },
+      },
+      beta: { current: {}, upstreams: { 'Upstream(7)': { model_price: 14 } } },
+    },
+    true
+  )
+  const success = vi.spyOn(toast, 'success')
+  const error = vi.spyOn(toast, 'error')
+  patch
+    .mockResolvedValueOnce({ data: { success: true } })
+    .mockResolvedValueOnce({
+      data: { success: false, message: 'Reference store unavailable' },
+    })
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for alpha from Official pricing preset',
+    })
+  )
+  await user.click(
+    screen.getByRole('button', { name: /Divide by exchange rate/ })
+  )
+  await user.click(screen.getByRole('button', { name: 'Apply Sync' }))
+  await user.click(screen.getByRole('button', { name: 'Confirm Changes' }))
+
+  const retry = await screen.findByRole('button', {
+    name: 'Retry official prices',
+  })
+  expect(screen.getByRole('alert')).toHaveTextContent('alpha')
+  expect(error).toHaveBeenCalledWith(
+    'Site prices saved. Official reference prices could not be saved.',
+    { description: 'Reference store unavailable' }
+  )
+  expect(success).not.toHaveBeenCalledWith('Prices synced successfully')
+  expect(patch.mock.calls[0]).toEqual([
+    '/api/option/model_pricing',
+    {
+      changes: [
+        {
+          model_name: 'alpha',
+          expected_version: 'empty',
+          pricing: { 'billing_setting.billing_mode': 'ratio', ModelPrice: 1 },
+        },
+      ],
+    },
+  ])
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Select price for beta from Upstream(7)',
+    })
+  )
+  patch.mockRejectedValueOnce(new Error('Still unavailable'))
+  await user.click(retry)
+  await waitFor(() => expect(error).toHaveBeenCalledWith('Still unavailable'))
+
+  let finishRetry!: () => void
+  const waiting = new Promise<void>((resolve) => {
+    finishRetry = resolve
+  })
+  patch.mockImplementationOnce(async () => {
+    await waiting
+    return { data: { success: true } }
+  })
+  retry.focus()
+  await user.keyboard('{Enter}')
+  await waitFor(() => expect(retry).toBeDisabled())
+  await act(async () => {
+    finishRetry()
+  })
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('button', { name: 'Retry official prices' })
+    ).not.toBeInTheDocument()
+  )
+  const originalQuote = [
+    '/api/option/model_reference_pricing',
+    { set: { alpha: { source: '官方倍率预设(-100)', model_price: 7 } } },
+  ]
+  expect(patch.mock.calls.slice(1)).toEqual([
+    originalQuote,
+    originalQuote,
+    originalQuote,
+  ])
+  expect(
+    screen.getByRole('checkbox', {
+      name: 'Select price for beta from Upstream(7)',
+    })
+  ).toBeChecked()
+})
+
+it('drops a successfully replaced quote from the retry while keeping the other failed models', async () => {
+  const { user, patch } = await renderAdjustmentSync(
+    {
+      alpha: {
+        current: {},
+        upstreams: {
+          '官方倍率预设(-100)': { model_price: 7 },
+          'models.dev 价格预设(-101)': { model_price: 2 },
+        },
+      },
+      beta: {
+        current: {},
+        upstreams: { '官方倍率预设(-100)': { model_price: 14 } },
+      },
+    },
+    true
+  )
+  patch
+    .mockResolvedValueOnce({ data: { success: true } })
+    .mockRejectedValueOnce(new Error('Reference save failed'))
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for alpha from Official pricing preset',
+    })
+  )
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Select price for beta from Official pricing preset',
+    })
+  )
+  await user.click(screen.getByRole('button', { name: 'Apply Sync' }))
+  await user.click(screen.getByRole('button', { name: 'Confirm Changes' }))
+  const retry = await screen.findByRole('button', {
+    name: 'Retry official prices',
+  })
+  expect(screen.getByRole('alert')).toHaveTextContent('alpha')
+  expect(screen.getByRole('alert')).toHaveTextContent('beta')
+
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Select price for alpha from models.dev pricing preset',
+    })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Save as official prices only' })
+  )
+  await waitFor(() =>
+    expect(screen.getByRole('alert')).not.toHaveTextContent('alpha')
+  )
+  await user.click(retry)
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('button', { name: 'Retry official prices' })
+    ).not.toBeInTheDocument()
+  )
+  expect(patch.mock.calls.slice(2)).toEqual([
+    [
+      '/api/option/model_reference_pricing',
+      {
+        set: { alpha: { model_price: 2, source: 'models.dev 价格预设(-101)' } },
+      },
+    ],
+    [
+      '/api/option/model_reference_pricing',
+      { set: { beta: { model_price: 14, source: '官方倍率预设(-100)' } } },
+    ],
+  ])
+})
+
+it('keeps unsaved quotes when the sync panel is reopened and can dismiss them without a write', async () => {
+  const { user, patch, client, unmount } = await renderAdjustmentSync(
+    {
+      alpha: {
+        current: {},
+        upstreams: { '官方倍率预设(-100)': { model_price: 7 } },
+      },
+    },
+    true
+  )
+  patch.mockRejectedValueOnce(new Error('Reference store unavailable'))
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for alpha from Official pricing preset',
+    })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Save as official prices only' })
+  )
+  expect(
+    await screen.findByRole('button', { name: 'Retry official prices' })
+  ).toBeEnabled()
+  unmount()
+  render(
+    <QueryClientProvider client={client}>
+      <UpstreamRatioSync />
+    </QueryClientProvider>
+  )
+  expect(
+    await screen.findByRole('button', { name: 'Retry official prices' })
+  ).toBeEnabled()
+  await user.click(screen.getByRole('button', { name: 'Dismiss retry' }))
+  expect(
+    screen.queryByRole('button', { name: 'Retry official prices' })
+  ).not.toBeInTheDocument()
+  expect(patch).toHaveBeenCalledOnce()
+})
+
+it('imports a numeric official quote for an expression model without offering to replace its site price', async () => {
+  const { user, patch } = await renderAdjustmentSync(
+    {
+      b: {
+        current: {
+          billing_mode: 'tiered_expr',
+          billing_expr: 'tier("site",p+c)',
+        },
+        upstreams: {},
+        reference_only: {
+          '官方倍率预设(-100)': { model_ratio: 1, completion_ratio: 2 },
+        },
+      },
+    },
+    true
+  )
+  await user.click(
+    await screen.findByRole('checkbox', {
+      name: 'Select price for b from Official pricing preset',
+    })
+  )
+  expect(screen.getByRole('button', { name: 'Apply Sync' })).toBeDisabled()
+  await user.click(
+    screen.getByRole('button', { name: 'Save as official prices only' })
+  )
+  await waitFor(() =>
+    expect(patch).toHaveBeenCalledWith('/api/option/model_reference_pricing', {
+      set: {
+        b: {
+          source: '官方倍率预设(-100)',
+          model_ratio: 1,
+          completion_ratio: 2,
+        },
+      },
+    })
+  )
+  expect(patch).toHaveBeenCalledOnce()
 })

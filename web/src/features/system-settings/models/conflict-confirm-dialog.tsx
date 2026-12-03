@@ -16,12 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Label } from '@/components/ui/label'
 
 export type ConflictItem = {
   channel: string
@@ -40,9 +43,13 @@ type ConflictConfirmDialogProps = {
   error?: string
   onReload?: () => void
   exchangeRateSummary?: string
+  /** Also keep each source quote as the model's official reference price. */
+  recordReference?: boolean
+  onRecordReferenceChange?: (checked: boolean) => void
 }
 export function ConflictConfirmDialog(props: ConflictConfirmDialogProps) {
   const { t } = useTranslation()
+  const recordReferenceId = useId()
   const conflicts = props.conflicts
   return (
     <ConfirmDialog
@@ -60,6 +67,30 @@ export function ConflictConfirmDialog(props: ConflictConfirmDialogProps) {
         <p className='text-muted-foreground text-sm'>
           {props.exchangeRateSummary}
         </p>
+      )}
+      {props.onRecordReferenceChange && (
+        <div className='flex items-start gap-2'>
+          <Checkbox
+            id={recordReferenceId}
+            className='mt-0.5'
+            checked={props.recordReference ?? false}
+            disabled={props.isLoading}
+            onCheckedChange={(checked) =>
+              props.onRecordReferenceChange?.(checked === true)
+            }
+          />
+          <Label
+            htmlFor={recordReferenceId}
+            className='flex-col items-start gap-1 leading-normal'
+          >
+            {t('Also record the source prices as official reference prices')}
+            <span className='text-muted-foreground text-xs font-normal'>
+              {t(
+                'The model square compares site prices with them to show discount badges. Exchange rate adjustments are not applied to them.'
+              )}
+            </span>
+          </Label>
+        </div>
       )}
       {props.error && (
         <ErrorState
