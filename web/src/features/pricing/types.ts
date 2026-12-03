@@ -55,6 +55,24 @@ export type BillingPluginVariant = {
   billing_usage_examples?: BillingUsageExample[]
 }
 
+/** Compared price components: tokens in USD per 1M, requests in USD per call. */
+export type DiscountComponent = 'input' | 'output' | 'cache_read' | 'request'
+
+/**
+ * Site price compared with the imported official reference price, before the
+ * viewer's group ratio and recharge rate.
+ */
+export type OfficialDiscount = {
+  /** Largest comparable input, output, cache-read or request ratio across samples. */
+  ratio: number
+  components: Partial<Record<DiscountComponent, number>>
+  official: Partial<Record<DiscountComponent, number>>
+  sampled?: boolean
+  reference_model?: string
+  source?: string
+  updated_at?: number
+}
+
 export type PricingModel = {
   billing_plugin_variants?: BillingPluginVariant[]
   // Requests outside the plugin variants still pay the model-level price.
@@ -68,6 +86,8 @@ export type PricingModel = {
   vendor_icon?: string
   vendor_description?: string
   quota_type: number
+  /** Site quota units per USD when these prices were calculated. */
+  quota_per_unit?: number
   model_ratio: number
   completion_ratio: number
   model_price?: number
@@ -91,6 +111,12 @@ export type PricingModel = {
   billing_usage_examples?: BillingUsageExample[]
   /** Pricing version returned by backend, useful for cache busting */
   pricing_version?: string
+  /** Present only while the model square shows discount badges. */
+  official_discount?: OfficialDiscount | null
+  /** Unix time the limited-time offer ends; sent only beside a discount. */
+  promotion_ends_at?: number
+  /** Largest displayed price/official ratio that still shows a badge. */
+  discount_badge_threshold?: number
   /**
    * Optional model metadata fields reserved for backend-provided catalog data.
    * Keep them data-driven; do not synthesize display values on the client.
@@ -130,12 +156,15 @@ export type PricingData = {
   success: boolean
   message?: string
   data: PricingModel[]
+  quota_per_unit?: number
   vendors: PricingVendor[]
   group_ratio: Record<string, number>
   usable_group: Record<string, { desc: string; ratio: number }>
   supported_endpoint: Record<string, string>
   auto_groups: string[]
   model_order?: ModelOrder
+  /** Present only while the model square shows discount badges. */
+  discount_badge_threshold?: number
 }
 
 export type TokenUnit = 'M' | 'K'

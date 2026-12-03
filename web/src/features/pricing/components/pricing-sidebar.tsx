@@ -31,6 +31,7 @@ import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
 import {
+  DISCOUNTED_FILTER,
   ENDPOINT_TYPES,
   FILTER_ALL,
   QUOTA_TYPES,
@@ -73,6 +74,12 @@ export interface PricingSidebarProps {
   models: PricingModel[]
   hasActiveFilters: boolean
   onClearFilters: () => void
+  /** Discount filter, shown while discount badges are enabled. */
+  discount?: {
+    value: string
+    discountedCount: number
+    onChange: (value: string) => void
+  }
   className?: string
 }
 
@@ -287,6 +294,25 @@ export const PricingSidebar = memo(function PricingSidebar(
       )}
 
       <div className='space-y-1'>
+        {props.discount && (
+          <FilterSection
+            title={t('Official price discount')}
+            value={props.discount.value}
+            options={[
+              {
+                value: FILTER_ALL,
+                label: t('Any price'),
+                count: props.models.length,
+              },
+              {
+                value: DISCOUNTED_FILTER,
+                label: t('Below official price'),
+                count: props.discount.discountedCount,
+              },
+            ]}
+            onChange={props.discount.onChange}
+          />
+        )}
         <FilterSection
           title={t('Groups')}
           value={props.groupFilter}
