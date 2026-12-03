@@ -28,3 +28,6 @@ export * from './model-form'
 // Actions
 export * from './model-actions'
 export * from './vendor-actions'
+
+// Limited-time offers
+export * from './promotion'
