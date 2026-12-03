@@ -451,7 +451,11 @@ export type DifferencesMap = Record<
 export type PricingSyncValues = Partial<Record<RatioType, number | string>>
 export type PricingSyncModels = Record<
   string,
-  { current: PricingSyncValues; upstreams: Record<string, PricingSyncValues> }
+  {
+    current: PricingSyncValues
+    upstreams: Record<string, PricingSyncValues>
+    reference_only?: Record<string, PricingSyncValues>
+  }
 >
 
 export type UpstreamChannelsResponse = {
@@ -469,6 +473,7 @@ export type UpstreamConfig = {
 
 export type FetchUpstreamRatiosRequest = {
   include_unchanged?: boolean
+  include_reference_prices?: boolean
   upstreams: UpstreamConfig[]
   timeout: number
 }

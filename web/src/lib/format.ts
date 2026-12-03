@@ -66,9 +66,12 @@ export function formatCompactNumber(
   }).format(value as number)
 }
 
-export function formatPercent(value: number | null | undefined): string {
+export function formatPercent(
+  value: number | null | undefined,
+  locales?: Intl.LocalesArgument
+): string {
   if (value == null || Number.isNaN(value as number)) return '-'
-  return Intl.NumberFormat(undefined, {
+  return Intl.NumberFormat(locales, {
     style: 'percent',
     maximumFractionDigits: 2,
   }).format((value as number) / 100)

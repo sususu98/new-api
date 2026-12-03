@@ -72,12 +72,16 @@ it.each([200, 400])(
     const adapter: AxiosAdapter = async (config) => {
       if (
         config.method === 'get' &&
-        ['/api/status', '/api/pricing'].includes(config.url ?? '')
+        [
+          '/api/status',
+          '/api/pricing',
+          '/api/option/model_reference_pricing',
+        ].includes(config.url ?? '')
       ) {
         const data =
-          config.url === '/api/status'
-            ? { success: true, data: {} }
-            : { success: true, data: [], vendors: [] }
+          config.url === '/api/pricing'
+            ? { success: true, data: [], vendors: [] }
+            : { success: true, data: {} }
         return { data, status: 200, statusText: 'OK', headers: {}, config }
       }
       if (

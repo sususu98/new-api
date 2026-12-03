@@ -16,13 +16,25 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckSquare, RefreshCcw } from 'lucide-react'
+import {
+  skipToken,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
+import {
+  AlertTriangle,
+  BadgePercent,
+  CheckSquare,
+  RefreshCcw,
+} from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ErrorState } from '@/components/error-state'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
 import {
@@ -30,8 +42,11 @@ import {
   getModelPricing,
   saveModelPricing,
   invalidateModelPricing,
+  invalidateModelReferencePricing,
+  updateModelReferencePricing,
   type ModelPricingConfig,
   type ModelPricingChange,
+  type ModelReferencePricing,
 } from '@/features/model-pricing/api'
 import {
   getSitePricingCurrency,
@@ -42,7 +57,9 @@ import { handleServerError } from '@/lib/handle-server-error'
 import {
   requireServerSuccess,
   createServerError,
+  getServerErrorMessage,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { fetchUpstreamRatios, getUpstreamChannels } from '../api'
@@ -76,6 +93,8 @@ import {
   describeSyncPrice,
   getSyncExpressionPricing,
   getUpstreamDisplayName,
+  isOfficialPriceSource,
+  referencePriceFromSync,
   type PricingSourceSelection,
 } from './upstream-ratio-sync-helpers'
 import { UpstreamRatioSyncTable } from './upstream-ratio-sync-table'
@@ -91,6 +110,8 @@ type SyncPreview = {
   conflicts: ConflictItem[]
   changes: ModelPricingChange[]
   resolutions: Record<string, PricingSyncValues>
+  /** Unadjusted source quotes, saved as official prices when chosen. */
+  references: ModelReferencePricing
   exchangeRateSummary?: string
 }
 
@@ -116,6 +137,21 @@ export function UpstreamRatioSync() {
   const [selections, setSelections] = useState<
     Record<string, { source: string; adjustment: PriceAdjustment }>
   >({})
+  const selectablePrices = useMemo(
+    () =>
+      Object.fromEntries(
+        Object.entries(prices).map(([model, row]) => [
+          model,
+          row.reference_only
+            ? { ...row, upstreams: { ...row.reference_only, ...row.upstreams } }
+            : row,
+        ])
+      ),
+    [prices]
+  )
+  const hasReferenceOnlySelection = Object.entries(selections).some(
+    ([model, { source }]) => Boolean(prices[model]?.reference_only?.[source])
+  )
   const selectedSources = useMemo(
     () =>
       Object.fromEntries(
@@ -137,6 +173,19 @@ export function UpstreamRatioSync() {
     [selections]
   )
   const [preview, setPreview] = useState<SyncPreview | null>(null)
+  const [recordReference, setRecordReference] = useState(false)
+  // Closing the sync dialog unmounts this panel. Keep failed quotes in the
+  // active login's in-memory cache so either sync entry point can retry them.
+  const sessionId = useAuthStore((state) => state.auth.session?.sid)
+  const referenceImportKey = ['official-price-import', sessionId] as const
+  const { data: unsavedReferences = {} } = useQuery<ModelReferencePricing>({
+    queryKey: referenceImportKey,
+    queryFn: skipToken,
+    initialData: {},
+    gcTime: Infinity,
+  })
+  const savingReferences =
+    useIsMutating({ mutationKey: referenceImportKey }) > 0
   const [loadingBaseline, setLoadingBaseline] = useState(false)
   const { data: channelsData } = useQuery({
     queryKey: ['upstream-channels'],
@@ -157,14 +206,16 @@ export function UpstreamRatioSync() {
   const adjustedPrices = useMemo(
     () =>
       Object.fromEntries(
-        Object.entries(selections).map(([model, entry]) => [
-          model,
-          adjustSyncPrice(
-            prices[model]?.upstreams[entry.source] ?? {},
-            entry.adjustment,
-            rate
-          ),
-        ])
+        Object.entries(selections)
+          .filter(([model, { source }]) => prices[model]?.upstreams[source])
+          .map(([model, entry]) => [
+            model,
+            adjustSyncPrice(
+              prices[model]?.upstreams[entry.source] ?? {},
+              entry.adjustment,
+              rate
+            ),
+          ])
       ),
     [selections, prices, rate]
   )
@@ -226,26 +277,86 @@ export function UpstreamRatioSync() {
     onError: (error: Error) =>
       handleServerError(error, t('Failed to fetch upstream prices')),
   })
-  const syncMutation = useMutation({
-    mutationFn: async (confirmed: SyncPreview) => {
-      await saveModelPricing(confirmed.changes)
-      return confirmed.resolutions
+  const referenceMutation = useMutation({
+    mutationKey: referenceImportKey,
+    scope: { id: 'official-price-import' },
+    mutationFn: (batch: {
+      references: ModelReferencePricing
+      sitePricesSaved?: boolean
+    }) => updateModelReferencePricing({ set: batch.references }),
+    onSuccess: async (_, batch) => {
+      // A newer successful import also resolves a previous failure for that model.
+      queryClient.setQueryData<ModelReferencePricing>(
+        referenceImportKey,
+        (previous) =>
+          previous &&
+          Object.fromEntries(
+            Object.entries(previous).filter(
+              ([name]) => !Object.hasOwn(batch.references, name)
+            )
+          )
+      )
+      toast.success(
+        batch.sitePricesSaved
+          ? t('Prices synced successfully')
+          : t('Saved official reference prices for {{count}} models', {
+              count: Object.keys(batch.references).length,
+            })
+      )
+      try {
+        await invalidateModelReferencePricing(queryClient)
+      } catch (error) {
+        handleServerError(error, t('Failed to load official reference prices'))
+      }
     },
-    onSuccess: async (saved) => {
+    onError: (error, batch) => {
+      queryClient.setQueryData<ModelReferencePricing>(
+        referenceImportKey,
+        (previous) => previous && { ...previous, ...batch.references }
+      )
+      const fallback = t('Failed to save official reference prices')
+      handleServerError(
+        error,
+        fallback,
+        batch.sitePricesSaved
+          ? {
+              title: t(
+                'Site prices saved. Official reference prices could not be saved.'
+              ),
+              description: getServerErrorMessage(error, fallback),
+            }
+          : undefined
+      )
+    },
+  })
+  const syncMutation = useMutation({
+    mutationFn: (confirmed: SyncPreview & { recordReference: boolean }) =>
+      saveModelPricing(confirmed.changes),
+    onSuccess: async (_, confirmed) => {
       setPrices((previous) =>
         Object.fromEntries(
           Object.entries(previous).map(([name, row]) => [
             name,
-            { ...row, current: saved[name] ?? row.current },
+            { ...row, current: confirmed.resolutions[name] ?? row.current },
           ])
         )
       )
       setSelections({})
       setConflictDialogOpen(false)
       setPricingBaseline(null)
-      toast.success(t('Prices synced successfully'))
-      await invalidateModelPricing(queryClient)
+      if (
+        confirmed.recordReference &&
+        Object.keys(confirmed.references).length
+      ) {
+        referenceMutation.mutate({
+          references: confirmed.references,
+          sitePricesSaved: true,
+        })
+      } else {
+        toast.success(t('Prices synced successfully'))
+      }
       try {
+        await invalidateModelPricing(queryClient)
         setPricingBaseline(await getModelPricing())
       } catch (error) {
         handleServerError(error, t('Reload pricing'))
@@ -278,7 +389,12 @@ export function UpstreamRatioSync() {
     syncMutation.reset()
     try {
       setPricingBaseline(await getModelPricing())
-      fetchMutation.mutate({ upstreams, timeout: 10, include_unchanged: true })
+      fetchMutation.mutate({
+        upstreams,
+        timeout: 10,
+        include_unchanged: true,
+        include_reference_prices: true,
+      })
     } catch (error) {
       handleServerError(error, t('Failed to load model pricing'))
     } finally {
@@ -290,14 +406,14 @@ export function UpstreamRatioSync() {
       setSelections((previous) => {
         const next = { ...previous }
         for (const entry of selected) {
-          if (!prices[entry.model]?.upstreams[entry.source]) continue
+          if (!selectablePrices[entry.model]?.upstreams[entry.source]) continue
           if (next[entry.model]?.source === entry.source) continue
           next[entry.model] = { source: entry.source, adjustment: 'keep' }
         }
         return next
       })
     },
-    [prices]
+    [selectablePrices]
   )
   const handleUnselectPrices = useCallback((models: string[]) => {
     setSelections((previous) => {
@@ -318,8 +434,39 @@ export function UpstreamRatioSync() {
     },
     []
   )
+  const buildReferences = () => {
+    const references: ModelReferencePricing = {}
+    for (const [model, entry] of Object.entries(selections)) {
+      const quote = selectablePrices[model]?.upstreams[entry.source]
+      const reference = quote && referencePriceFromSync(quote, entry.source)
+      if (reference) references[model] = reference
+    }
+    return references
+  }
+  const handleSaveReferences = () => {
+    const references = buildReferences()
+    const skipped = Object.values(selections).some(
+      (entry) => !isOfficialPriceSource(entry.source)
+    )
+    if (skipped) {
+      toast.warning(
+        t(
+          'Official prices can only be imported from the official pricing presets'
+        )
+      )
+    }
+    if (!Object.keys(references).length) {
+      if (!skipped) {
+        toast.warning(t('The selected sources have no comparable prices'))
+      }
+      return
+    }
+    referenceMutation.mutate({ references })
+  }
   const handleApplySync = () => {
-    if (!pricingBaseline || hasAdjustmentErrors) return
+    if (!pricingBaseline || hasAdjustmentErrors || hasReferenceOnlySelection) {
+      return
+    }
     const resolutions: Record<string, PricingSyncValues> = {}
     const conflicts: ConflictItem[] = []
     for (const [model, entry] of Object.entries(selections)) {
@@ -359,9 +506,15 @@ export function UpstreamRatioSync() {
       )
       // Freeze the exact save payload and its preview together. Changes to the
       // site exchange rate while this dialog is open cannot change the charge.
+      setRecordReference(
+        Object.values(selections).every((entry) =>
+          isOfficialPriceSource(entry.source)
+        )
+      )
       setPreview({
         conflicts,
         resolutions,
+        references: buildReferences(),
         changes: buildPricingChanges(
           pricingBaseline,
           pricingBaseline.options,
@@ -381,18 +534,60 @@ export function UpstreamRatioSync() {
     }
   }
   const isLoading =
-    loadingBaseline || fetchMutation.isPending || syncMutation.isPending
+    loadingBaseline ||
+    fetchMutation.isPending ||
+    syncMutation.isPending ||
+    savingReferences
   const selectedModels = Object.keys(selections)
+  const unsavedModels = Object.keys(unsavedReferences)
   const batchAdjustmentDisabled =
-    isLoading || selectedModels.length === 0 || rate === null
+    isLoading ||
+    hasReferenceOnlySelection ||
+    selectedModels.length === 0 ||
+    rate === null
   return (
     <div className='flex h-full min-h-0 flex-col gap-3'>
+      {unsavedModels.length > 0 && (
+        <Alert className='shrink-0'>
+          <AlertTriangle aria-hidden='true' />
+          <AlertTitle>{t('Unsaved official reference prices')}</AlertTitle>
+          <AlertDescription className='flex min-w-0 flex-wrap items-center justify-between gap-2'>
+            <span className='max-h-16 min-w-0 flex-1 basis-48 overflow-y-auto font-mono text-xs wrap-anywhere'>
+              {unsavedModels.join(', ')}
+            </span>
+            <div className='flex flex-wrap gap-1.5'>
+              <Button
+                variant='outline'
+                size='sm'
+                disabled={isLoading}
+                onClick={() =>
+                  referenceMutation.mutate({ references: unsavedReferences })
+                }
+              >
+                {t('Retry official prices')}
+              </Button>
+              <Button
+                variant='ghost'
+                size='sm'
+                disabled={isLoading}
+                onClick={() => queryClient.setQueryData(referenceImportKey, {})}
+              >
+                {t('Dismiss retry')}
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
       <div className='flex shrink-0 flex-wrap items-center gap-2'>
         <PriceAdjustmentSelect
           value={null}
           currency={currency}
           label={t('Set selected prices')}
-          disabled={isLoading || !Object.keys(selections).length}
+          disabled={
+            isLoading ||
+            hasReferenceOnlySelection ||
+            !Object.keys(selections).length
+          }
           onChange={(mode) => handleAdjustPrices(Object.keys(selections), mode)}
         />
         <span className='text-muted-foreground text-xs'>
@@ -431,7 +626,7 @@ export function UpstreamRatioSync() {
                 {t('Select price sources')}
               </Button>
             }
-            prices={prices}
+            prices={selectablePrices}
             differences={differences}
             selectedSources={selectedSources}
             adjustments={adjustments}
@@ -504,18 +699,32 @@ export function UpstreamRatioSync() {
             </Button>
           )}
         </div>
-        <Button
-          onClick={handleApplySync}
-          disabled={
-            !pricingBaseline ||
-            !Object.keys(selectedSources).length ||
-            hasAdjustmentErrors ||
-            isLoading
-          }
-        >
-          <CheckSquare className='size-4' aria-hidden />
-          {t('Apply Sync')}
-        </Button>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Button
+            variant='outline'
+            onClick={handleSaveReferences}
+            disabled={!Object.keys(selectedSources).length || isLoading}
+            title={t(
+              'Save the selected source prices as official reference prices without changing site prices'
+            )}
+          >
+            <BadgePercent className='size-4' aria-hidden />
+            {t('Save as official prices only')}
+          </Button>
+          <Button
+            onClick={handleApplySync}
+            disabled={
+              !pricingBaseline ||
+              !Object.keys(selectedSources).length ||
+              hasReferenceOnlySelection ||
+              hasAdjustmentErrors ||
+              isLoading
+            }
+          >
+            <CheckSquare className='size-4' aria-hidden />
+            {t('Apply Sync')}
+          </Button>
+        </div>
       </div>
       <ChannelSelectorDialog
         open={channelDialogOpen}
@@ -534,8 +743,16 @@ export function UpstreamRatioSync() {
         }}
         conflicts={preview?.conflicts ?? []}
         exchangeRateSummary={preview?.exchangeRateSummary}
+        recordReference={recordReference}
+        onRecordReferenceChange={
+          preview &&
+          Object.keys(preview.references).length === preview.conflicts.length &&
+          preview.conflicts.length > 0
+            ? setRecordReference
+            : undefined
+        }
         onConfirm={() => {
-          if (preview) syncMutation.mutate(preview)
+          if (preview) syncMutation.mutate({ ...preview, recordReference })
         }}
         isLoading={syncMutation.isPending}
         error={syncMutation.error?.message}

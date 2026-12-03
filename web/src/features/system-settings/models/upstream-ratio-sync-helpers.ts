@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import i18next from 'i18next'
 import { createContext, useContext } from 'react'
 
+import type { ModelReferencePrice } from '@/features/model-pricing/api'
 import {
   formatPricingAmount,
   USD_PRICING_CURRENCY,
@@ -49,23 +50,73 @@ import type {
 export type PricingSourceSelection = { model: string; source: string }
 export type PricingSourceSelections = Record<string, string>
 
-export function getUpstreamDisplayName(
-  sourceName: string,
-  t: (key: string) => string
-): string {
+function getPricingPreset(
+  sourceName: string
+): 'official' | 'models.dev' | null {
   if (
     sourceName === OFFICIAL_CHANNEL_NAME ||
     sourceName === `${OFFICIAL_CHANNEL_NAME}(${OFFICIAL_CHANNEL_ID})`
   ) {
-    return t('Official pricing preset')
+    return 'official'
   }
   if (
     sourceName === MODELS_DEV_PRESET_NAME ||
     sourceName === `${MODELS_DEV_PRESET_NAME}(${MODELS_DEV_PRESET_ID})`
   ) {
-    return t('models.dev pricing preset')
+    return 'models.dev'
   }
+  return null
+}
+
+export function getUpstreamDisplayName(
+  sourceName: string,
+  t: (key: string) => string
+): string {
+  const preset = getPricingPreset(sourceName)
+  if (preset === 'official') return t('Official pricing preset')
+  if (preset === 'models.dev') return t('models.dev pricing preset')
   return sourceName
+}
+
+/** Built-in presets quote official prices; other sources are resellers. */
+export function isOfficialPriceSource(sourceName: string): boolean {
+  return getPricingPreset(sourceName) !== null
+}
+
+/**
+ * An upstream quote as received, before any exchange rate adjustment, kept as
+ * the official price the model square compares with.
+ */
+export function referencePriceFromSync(
+  values: PricingSyncValues,
+  source: string
+): ModelReferencePrice | null {
+  if (!isOfficialPriceSource(source)) return null
+  const reference: ModelReferencePrice = { source }
+  if (values.billing_mode === 'tiered_expr') {
+    if (
+      typeof values.billing_expr !== 'string' ||
+      !values.billing_expr.trim()
+    ) {
+      return null
+    }
+    reference.billing_mode = 'tiered_expr'
+    reference.billing_expr = values.billing_expr
+    return reference
+  }
+  if (typeof values.model_price === 'number') {
+    reference.model_price = values.model_price
+    return reference
+  }
+  if (typeof values.model_ratio !== 'number') return null
+  reference.model_ratio = values.model_ratio
+  if (typeof values.completion_ratio === 'number') {
+    reference.completion_ratio = values.completion_ratio
+  }
+  if (typeof values.cache_ratio === 'number') {
+    reference.cache_ratio = values.cache_ratio
+  }
+  return reference
 }
 
 export function getSyncPriceKind(
