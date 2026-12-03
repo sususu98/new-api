@@ -3,7 +3,9 @@ package billingexpr
 import (
 	"fmt"
 	"math"
+	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -32,7 +34,7 @@ func RunExprWithRequest(exprStr string, params TokenParams, request RequestInput
 	if err != nil {
 		return 0, TraceResult{}, err
 	}
-	return runProgram(entry.prog, entry.requestRules, entry.usedVars, params, request)
+	return runProgram(entry.prog, entry.requestRules, entry.usedVars, params, request, nil)
 }
 
 // RunExprByHash is like RunExpr but accepts a pre-computed hash for the cache
@@ -47,10 +49,10 @@ func RunExprByHashWithRequest(exprStr, hash string, params TokenParams, request 
 	if err != nil {
 		return 0, TraceResult{}, err
 	}
-	return runProgram(entry.prog, entry.requestRules, entry.usedVars, params, request)
+	return runProgram(entry.prog, entry.requestRules, entry.usedVars, params, request, nil)
 }
 
-func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[string]bool, params TokenParams, request RequestInput) (float64, TraceResult, error) {
+func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[string]bool, params TokenParams, request RequestInput, catalogUsage *TokenParams) (float64, TraceResult, error) {
 	trace := TraceResult{
 		BillingUnit:  BillingUnitToken,
 		RequestRules: append([]RequestRuleTrace(nil), requestRules...),
@@ -65,6 +67,13 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 			return 0, trace, fmt.Errorf("image_count must be between 1 and %d", dto.MaxImageN)
 		}
 		trace.ImageCount = &imageCount
+	}
+
+	clockTime := func(tz string) time.Time {
+		if catalogUsage != nil {
+			return request.At
+		}
+		return timeInZone(request.At, tz)
 	}
 
 	env := map[string]any{
@@ -135,11 +144,11 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 			}
 			return strings.Contains(fmt.Sprint(source), substr)
 		},
-		"hour":    func(tz string) int { return timeInZone(tz).Hour() },
-		"minute":  func(tz string) int { return timeInZone(tz).Minute() },
-		"weekday": func(tz string) int { return int(timeInZone(tz).Weekday()) },
-		"month":   func(tz string) int { return int(timeInZone(tz).Month()) },
-		"day":     func(tz string) int { return timeInZone(tz).Day() },
+		"hour":    func(tz string) int { return clockTime(tz).Hour() },
+		"minute":  func(tz string) int { return clockTime(tz).Minute() },
+		"weekday": func(tz string) int { return int(clockTime(tz).Weekday()) },
+		"month":   func(tz string) int { return int(clockTime(tz).Month()) },
+		"day":     func(tz string) int { return clockTime(tz).Day() },
 		"max":     math.Max,
 		"min":     math.Min,
 		"abs":     math.Abs,
@@ -147,6 +156,9 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 		"floor":   math.Floor,
 	}
 
+	if catalogUsage != nil {
+		env["_catalog_p"], env["_catalog_c"] = catalogUsage.P, catalogUsage.C
+	}
 	out, err := expr.Run(prog, env)
 	if err != nil {
 		return 0, trace, fmt.Errorf("expr run error: %w", err)
@@ -158,16 +170,30 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 	return f, trace, nil
 }
 
-func timeInZone(tz string) time.Time {
+// Cache valid IANA locations so sampling many prices in the same zone only
+// reads its zoneinfo file once.
+var billingTimeLocations sync.Map
+
+// timeInZone returns at, or the current time when at is zero, in a timezone.
+func timeInZone(at time.Time, tz string) time.Time {
+	if at.IsZero() {
+		at = time.Now()
+	}
 	tz = strings.TrimSpace(tz)
-	if tz == "" {
-		return time.Now().UTC()
+	if tz == "" || tz == "UTC" {
+		return at.UTC()
+	}
+	if cached, ok := billingTimeLocations.Load(tz); ok {
+		return at.In(cached.(*time.Location))
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return time.Now().UTC()
+		return at.UTC()
 	}
-	return time.Now().In(loc)
+	if path.Clean(tz) == tz {
+		billingTimeLocations.Store(tz, loc)
+	}
+	return at.In(loc)
 }
 
 func normalizeHeaders(headers map[string]string) map[string]string {

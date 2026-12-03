@@ -83,6 +83,15 @@ export function ModelsPrimaryButtons() {
           {t('Model square order')}
         </Button>
       )}
+      {isRoot && (
+        <Button
+          onClick={() => setOpen('model-square-discount')}
+          variant='outline'
+          size='sm'
+        >
+          {t('Discount badges')}
+        </Button>
+      )}
       {/* Create Model */}
       <Button onClick={handleCreateModel} size='sm'>
         <Plus className='h-4 w-4' />

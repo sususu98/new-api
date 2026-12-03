@@ -152,6 +152,7 @@ export async function invalidateModelPricing(client: QueryClient) {
   await Promise.all([
     client.invalidateQueries({ queryKey: ['model-pricing-config'] }),
     client.invalidateQueries({ queryKey: ['model-pricing-preview'] }),
+    client.invalidateQueries({ queryKey: MODEL_REFERENCE_PRICING_QUERY_KEY }),
     client.invalidateQueries({ queryKey: ['system-options'] }),
     client.invalidateQueries({ queryKey: ['pricing'] }),
     client.invalidateQueries({ queryKey: ['models'] }),
@@ -216,4 +217,89 @@ export function buildPricingChanges(
     })
   }
   return changes
+}
+
+// ----------------------------------------------------------------------------
+// Official reference prices (model square discount badge only; never billed)
+// ----------------------------------------------------------------------------
+
+export type ModelReferencePrice = {
+  model_ratio?: number
+  completion_ratio?: number
+  cache_ratio?: number
+  model_price?: number
+  billing_mode?: string
+  billing_expr?: string
+  /** Reuse another model's official price instead of a price of its own. */
+  alias_of?: string
+  source?: string
+  updated_at?: number
+  pending?: ModelReferencePrice
+}
+
+export type ModelReferencePricing = Record<string, ModelReferencePrice>
+
+export type ModelReferencePreview = {
+  reference_model: string
+  source: string
+  base_ratio?: number
+}
+
+export const MODEL_REFERENCE_PRICING_QUERY_KEY = [
+  'model-reference-pricing',
+] as const
+
+export async function getModelReferencePricing(): Promise<{
+  references: ModelReferencePricing
+  previews: Record<string, ModelReferencePreview>
+}> {
+  const res = await api.get('/api/option/model_reference_pricing')
+  if (!res.data.success) {
+    throw createServerError(
+      res.data,
+      t('Failed to load official reference prices')
+    )
+  }
+  return { references: res.data.data ?? {}, previews: res.data.previews ?? {} }
+}
+
+export async function updateModelReferencePricing(request: {
+  set?: ModelReferencePricing
+  delete?: string[]
+  review?: { model: string; quote: ModelReferencePrice; accept: boolean }
+}): Promise<ModelReferencePricing> {
+  const res = await api.patch('/api/option/model_reference_pricing', request)
+  if (!res.data.success) {
+    throw createServerError(
+      res.data,
+      t('Failed to save official reference prices')
+    )
+  }
+  return res.data.data ?? {}
+}
+
+/** Outcome of refreshing the official prices imported from pricing presets. */
+export type ModelReferencePricingRefresh = {
+  updated: number
+  unchanged: number
+  /** Prices their source no longer quotes; they keep their last price. */
+  not_quoted: number
+  pending_review?: number
+  failed_sources?: string[]
+}
+
+export async function refreshModelReferencePricing(): Promise<ModelReferencePricingRefresh> {
+  const res = await api.post('/api/option/model_reference_pricing/refresh')
+  if (!res.data.success) {
+    throw createServerError(res.data, t('Failed to refresh official prices'))
+  }
+  return res.data.data
+}
+
+export async function invalidateModelReferencePricing(client: QueryClient) {
+  await Promise.all([
+    client.invalidateQueries({ queryKey: MODEL_REFERENCE_PRICING_QUERY_KEY }),
+    client.invalidateQueries({ queryKey: ['pricing'] }),
+    client.invalidateQueries({ queryKey: ['models', 'square-usage'] }),
+  ])
 }

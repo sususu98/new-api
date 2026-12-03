@@ -20,6 +20,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
+import { invalidateModelReferencePricing } from '@/features/model-pricing/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -51,6 +52,14 @@ const STATUS_RELATED_KEYS = new Set([
   'QuotaRemindThreshold',
 ])
 
+const MODEL_PRICE_RELATED_KEYS = new Set([
+  'QuotaPerUnit',
+  'global.thinking_model_blacklist',
+  'global.effort_tail_model_ids',
+  'claude.thinking_adapter_enabled',
+  'gemini.thinking_adapter_enabled',
+])
+
 export function useUpdateOption() {
   const queryClient = useQueryClient()
 
@@ -61,6 +70,9 @@ export function useUpdateOption() {
       if (data.success) {
         // Always refresh system-options
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
+        if (MODEL_PRICE_RELATED_KEYS.has(variables.key)) {
+          void invalidateModelReferencePricing(queryClient)
+        }
 
         // If updating frontend-display-related config, also refresh status
         if (STATUS_RELATED_KEYS.has(variables.key)) {

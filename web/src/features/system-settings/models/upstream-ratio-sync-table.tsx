@@ -88,6 +88,9 @@ export function UpstreamRatioSyncTable(props: UpstreamRatioSyncTableProps) {
         .filter(
           ([model, values]) =>
             showUnchanged ||
+            Boolean(
+              values.reference_only && Object.keys(values.reference_only).length
+            ) ||
             Boolean(props.selectedSources[model]) ||
             Object.values(values.upstreams).some(
               (candidate) => !sameSyncPrice(values.current, candidate)
@@ -135,6 +138,7 @@ export function UpstreamRatioSyncTable(props: UpstreamRatioSyncTableProps) {
               (row) =>
                 row.prices.upstreams[source] &&
                 (showUnchanged ||
+                  row.prices.reference_only?.[source] ||
                   !sameSyncPrice(
                     row.prices.current,
                     row.prices.upstreams[source]

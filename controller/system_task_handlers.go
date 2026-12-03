@@ -2,10 +2,15 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"html"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -23,6 +28,123 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(officialPriceRefreshHandler{})
+	service.RegisterSystemTaskHandler(promotionEndNoticeHandler{})
+}
+
+// officialPriceRefreshHandler refreshes, once a day, the official prices
+// imported from the built-in pricing presets. A run that could not fetch a
+// preset fails after saving what the other presets quoted.
+type officialPriceRefreshHandler struct{}
+
+func (officialPriceRefreshHandler) Type() string { return model.SystemTaskTypeOfficialPrices }
+
+func (officialPriceRefreshHandler) Enabled() bool {
+	return operation_setting.ModelSquareSnapshot().OfficialPriceAutoRefresh
+}
+
+func (officialPriceRefreshHandler) Interval() time.Duration { return 24 * time.Hour }
+
+func (officialPriceRefreshHandler) NewPayload() any { return nil }
+
+func (officialPriceRefreshHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := refreshOfficialReferencePrices(ctx, officialPricePresets)
+	if err == nil && len(result.FailedSources) > 0 {
+		err = fmt.Errorf("failed to fetch %s", strings.Join(result.FailedSources, ", "))
+	}
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, result, err)
+}
+
+type promotionEndNoticeHandler struct{}
+
+func (promotionEndNoticeHandler) Type() string            { return model.SystemTaskTypePromotionNotice }
+func (promotionEndNoticeHandler) Interval() time.Duration { return 5 * time.Minute }
+func (promotionEndNoticeHandler) NewPayload() any         { return nil }
+func (promotionEndNoticeHandler) Enabled() bool {
+	square := operation_setting.ModelSquareSnapshot()
+	now := common.GetTimestamp()
+	for name, end := range square.PromotionEndsAt {
+		if end <= now && square.PromotionEndNotified[name] != end {
+			return true
+		}
+	}
+	return false
+}
+
+func (promotionEndNoticeHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	names, err := notifyEndedModelPromotions(ctx, common.GetTimestamp(), service.NotifyRootUsers)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]any{"models": names}, err)
+}
+
+// The scheduler holds the task lease. Read the saved deadlines and receipts
+// so a different master can take the next run before its option cache syncs.
+func notifyEndedModelPromotions(ctx context.Context, now int64, notify func(string, func(string) (string, string)) int) ([]string, error) {
+	var rows []model.Option
+	query := model.DB.WithContext(ctx).Where(&model.Option{Key: operation_setting.PromotionEndsAtKey}).
+		Or(&model.Option{Key: operation_setting.PromotionEndNotifiedKey})
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	var ends, notified map[string]int64
+	for _, row := range rows {
+		if strings.TrimSpace(row.Value) == "" {
+			continue
+		}
+		target := &ends
+		if row.Key == operation_setting.PromotionEndNotifiedKey {
+			target = &notified
+		}
+		if err := common.UnmarshalJsonStr(row.Value, target); err != nil {
+			return nil, err
+		}
+	}
+	receipts := make(map[string]int64)
+	var ended []string
+	for modelName, end := range ends {
+		if end > now {
+			continue
+		}
+		receipts[modelName] = end
+		if notified[modelName] != end {
+			ended = append(ended, modelName)
+		}
+	}
+	if len(ended) == 0 {
+		return nil, nil
+	}
+	slices.Sort(ended)
+	var belowOfficial []string
+	for _, price := range model.GetPricing() {
+		if price.OfficialDiscount != nil && price.OfficialDiscount.Ratio < 1 {
+			if _, found := slices.BinarySearch(ended, price.ModelName); found {
+				belowOfficial = append(belowOfficial, price.ModelName)
+			}
+		}
+	}
+	slices.Sort(belowOfficial)
+	sent := notify(model.SystemTaskTypePromotionNotice, func(lang string) (string, string) {
+		body := i18n.Translate(lang, i18n.MsgPromotionEnded, map[string]any{"Models": html.EscapeString(strings.Join(ended, ", "))})
+		if len(belowOfficial) > 0 {
+			body += " " + i18n.Translate(lang, i18n.MsgPromotionStillDiscounted, map[string]any{"Models": html.EscapeString(strings.Join(belowOfficial, ", "))})
+		}
+		return i18n.Translate(lang, i18n.MsgPromotionEndedSubject), body
+	})
+	if sent == 0 {
+		return ended, fmt.Errorf("no root user received the model promotion end notice")
+	}
+	data, err := common.Marshal(receipts)
+	if err != nil {
+		return ended, err
+	}
+	return ended, model.UpdateOptionsBulk(map[string]string{operation_setting.PromotionEndNotifiedKey: string(data)})
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

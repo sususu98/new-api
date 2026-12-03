@@ -63,6 +63,9 @@ export function Pricing() {
     quotaTypeFilter,
     endpointTypeFilter,
     tagFilter,
+    discountEnabled,
+    discountFilter,
+    discountedCount,
     tokenUnit,
     viewMode,
     showRechargePrice,
@@ -73,6 +76,7 @@ export function Pricing() {
     setQuotaTypeFilter,
     setEndpointTypeFilter,
     setTagFilter,
+    setDiscountFilter,
     setTokenUnit,
     setViewMode,
     setShowRechargePrice,
@@ -82,7 +86,7 @@ export function Pricing() {
     availableTags,
     clearFilters,
     clearSearch,
-  } = useFilters(models || [], modelOrder)
+  } = useFilters(models || [], modelOrder, { priceRate, usdExchangeRate })
 
   const handleModelClick = useCallback((modelName: string) => {
     setSelectedModelName(modelName)
@@ -104,6 +108,18 @@ export function Pricing() {
         (g) => !EXCLUDED_GROUPS.includes(g)
       ),
     [usableGroup]
+  )
+
+  const discount = useMemo(
+    () =>
+      discountEnabled
+        ? {
+            value: discountFilter,
+            discountedCount,
+            onChange: setDiscountFilter,
+          }
+        : undefined,
+    [discountEnabled, discountFilter, discountedCount, setDiscountFilter]
   )
 
   const handleClearAll = useCallback(() => {
@@ -222,6 +238,7 @@ export function Pricing() {
               models={models || []}
               hasActiveFilters={hasActiveFilters}
               onClearFilters={clearFilters}
+              discount={discount}
               className='hover-scrollbar sticky top-20 hidden max-h-[calc(100dvh-6rem)] self-start overflow-y-auto xl:block'
             />
 
@@ -255,6 +272,7 @@ export function Pricing() {
                 hasActiveFilters={hasActiveFilters}
                 activeFilterCount={activeFilterCount}
                 onClearFilters={clearFilters}
+                discount={discount}
               />
 
               {renderPricingContent()}

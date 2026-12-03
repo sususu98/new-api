@@ -251,6 +251,7 @@ export interface MissingModelsResponse {
 
 export type ModelSquareUsage = {
   model_name: string
+  below_official_price?: boolean
   icon?: string
   vendor_name?: string
   vendor_icon?: string

@@ -384,6 +384,65 @@ describe('pricing controls', () => {
     expect(props.onSortChange).toHaveBeenCalledWith('requests')
   })
 
+  it('offers the discount filter with counts only while discount badges are enabled', async () => {
+    const props = toolbarProps()
+    const models: PricingModel[] = ['cheap', 'full-price'].map(
+      (modelName, index) => ({
+        id: index + 1,
+        model_name: modelName,
+        quota_type: 0,
+        model_ratio: 1,
+        completion_ratio: 1,
+        enable_groups: ['default'],
+      })
+    )
+    const onChange = vi.fn()
+    const user = userEvent.setup()
+    const { rerender } = render(<PricingSidebar {...props} models={models} />)
+    expect(
+      screen.queryByRole('button', { name: /^Below official price/ })
+    ).not.toBeInTheDocument()
+
+    rerender(
+      <PricingSidebar
+        {...props}
+        models={models}
+        discount={{ value: 'all', discountedCount: 1, onChange }}
+      />
+    )
+    expect(
+      screen.getByRole('button', { name: /^Any price\s*2$/ })
+    ).toHaveAttribute('aria-pressed', 'true')
+    await user.click(
+      screen.getByRole('button', { name: /^Below official price\s*1$/ })
+    )
+    expect(onChange).toHaveBeenCalledWith('discounted')
+  })
+
+  it('lists the biggest discount sort only while discount badges are enabled', async () => {
+    const props = toolbarProps()
+    const user = userEvent.setup()
+    const { rerender } = render(<PricingToolbar {...props} />)
+    await user.click(screen.getByRole('button', { name: 'Name' }))
+    expect(await screen.findByRole('menu')).toBeVisible()
+    expect(
+      screen.queryByRole('menuitem', { name: 'Biggest discount' })
+    ).not.toBeInTheDocument()
+    await user.keyboard('{Escape}')
+
+    rerender(
+      <PricingToolbar
+        {...props}
+        discount={{ value: 'all', discountedCount: 0, onChange: vi.fn() }}
+      />
+    )
+    await user.click(screen.getByRole('button', { name: 'Name' }))
+    await user.click(
+      await screen.findByRole('menuitem', { name: 'Biggest discount' })
+    )
+    expect(props.onSortChange).toHaveBeenCalledWith('discount')
+  })
+
   it('opens mobile filters from the left, selects a group, and restores focus on close', async () => {
     const props = toolbarProps()
     const user = userEvent.setup()

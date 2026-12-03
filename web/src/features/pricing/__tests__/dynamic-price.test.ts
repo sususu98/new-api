@@ -31,7 +31,7 @@ import {
   getDynamicPricingTiers,
   getTaskUsagePriceUnitLabelKey,
   hasTaskUsageSchema,
-  isUnconfiguredTaskUsageModel,
+  isPricingUnconfigured,
 } from '../lib/dynamic-price'
 import { isTokenBasedModel } from '../lib/model-helpers'
 import type { PricingModel } from '../types'
@@ -371,7 +371,7 @@ describe('task dynamic pricing', () => {
     })
 
     assert.equal(hasTaskUsageSchema(secondsModel), true)
-    assert.equal(isUnconfiguredTaskUsageModel(secondsModel), true)
+    assert.equal(isPricingUnconfigured(secondsModel), true)
     assert.equal(getDynamicPricingSummary(secondsModel, summaryOptions), null)
     assert.equal(getBillingModeLabelKey(secondsModel), 'Task billing')
     assert.equal(getBillingModeLabelKey(countModel), 'Task billing')
@@ -386,7 +386,7 @@ describe('task dynamic pricing', () => {
       },
     })
 
-    assert.equal(isUnconfiguredTaskUsageModel(model), false)
+    assert.equal(isPricingUnconfigured(model), false)
     assert.ok(getDynamicPricingSummary(model, summaryOptions))
   })
 
@@ -399,7 +399,7 @@ describe('task dynamic pricing', () => {
       },
     })
 
-    assert.equal(isUnconfiguredTaskUsageModel(model), false)
+    assert.equal(isPricingUnconfigured(model), false)
     assert.equal(getDynamicPricingSummary(model, summaryOptions), null)
     assert.equal(isTokenBasedModel(model), false)
   })
@@ -469,7 +469,7 @@ describe('task dynamic pricing', () => {
     const model = pricingModel({})
 
     assert.equal(hasTaskUsageSchema(model), false)
-    assert.equal(isUnconfiguredTaskUsageModel(model), false)
+    assert.equal(isPricingUnconfigured(model), false)
     assert.equal(getBillingModeLabelKey(model), 'Token-based')
   })
 
@@ -695,7 +695,7 @@ describe('shared plugin price summaries', () => {
       ])
     )
     expect(
-      isUnconfiguredTaskUsageModel({
+      isPricingUnconfigured({
         ...model,
         billing_plugin_variants: model.billing_plugin_variants?.slice(0, 1),
       })
@@ -805,14 +805,14 @@ describe('shared plugin price summaries', () => {
       summary?.primaryEntries.every((entry) => !entry.formattedRange)
     ).toBe(true)
     expect(summary?.hasUnconfiguredProviders).toBe(true)
-    expect(isUnconfiguredTaskUsageModel(model)).toBe(false)
+    expect(isPricingUnconfigured(model)).toBe(false)
     const empty = {
       ...model,
       billing_plugin_variants: model.billing_plugin_variants?.map(
         (variant) => ({ ...variant, billing_expr: '' })
       ),
     }
-    expect(isUnconfiguredTaskUsageModel(empty)).toBe(true)
+    expect(isPricingUnconfigured(empty)).toBe(true)
     expect(
       getDynamicPricingSummary(empty, summaryOptions)?.primaryEntries
     ).toEqual([])

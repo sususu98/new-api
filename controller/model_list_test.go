@@ -11,13 +11,21 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/reference_pricing_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -448,11 +456,22 @@ func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
 
 func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	withSelfUseModeDisabled(t)
+	const inherited = "zz-tiered-visible-model@effort:high"
+	const rawOnly = "zz-unpriced-model@thinking:on@effort:high"
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"zz-tiered-empty-expr-model":0.1}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"zz-tiered-missing-expr-model":0.5}`))
 	withTieredBillingConfig(t, map[string]string{
+		rawOnly:                        "tiered_expr",
 		"zz-tiered-visible-model":      "tiered_expr",
 		"zz-tiered-empty-expr-model":   "tiered_expr",
 		"zz-tiered-missing-expr-model": "tiered_expr",
 	}, map[string]string{
+		rawOnly:                      `tier("unused", p + c)`,
 		"zz-tiered-visible-model":    `tier("base", p * 1 + c * 2)`,
 		"zz-tiered-empty-expr-model": "   ",
 	})
@@ -466,6 +485,8 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 		Status:   common.UserStatusEnabled,
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: inherited, ChannelId: 1, Enabled: true},
+		{Group: "default", Model: rawOnly, ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-tiered-visible-model", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-tiered-empty-expr-model", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-tiered-missing-expr-model", ChannelId: 1, Enabled: true},
@@ -480,6 +501,8 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	ListModels(ctx, constant.ChannelTypeOpenAI)
 
 	ids := decodeListModelsResponse(t, recorder)
+	assert.Contains(t, ids, inherited)
+	assert.NotContains(t, ids, rawOnly)
 	require.Contains(t, ids, "zz-tiered-visible-model")
 	require.NotContains(t, ids, "zz-tiered-empty-expr-model")
 	require.NotContains(t, ids, "zz-tiered-missing-expr-model")
@@ -493,12 +516,12 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 
 	emptyExprPricing, ok := pricingByName["zz-tiered-empty-expr-model"]
 	require.True(t, ok)
-	require.Empty(t, emptyExprPricing.BillingMode)
+	require.Equal(t, "tiered_expr", emptyExprPricing.BillingMode)
 	require.Empty(t, emptyExprPricing.BillingExpr)
 
 	missingExprPricing, ok := pricingByName["zz-tiered-missing-expr-model"]
 	require.True(t, ok)
-	require.Empty(t, missingExprPricing.BillingMode)
+	require.Equal(t, "tiered_expr", missingExprPricing.BillingMode)
 	require.Empty(t, missingExprPricing.BillingExpr)
 }
 
@@ -709,4 +732,323 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
+}
+
+func TestPricingShowsLimitedTimeOffersOnlyBesideActiveDiscounts(t *testing.T) {
+	now := common.GetTimestamp()
+	discount := &model.PricingDiscount{Ratio: 0.5}
+	pricing := []model.Pricing{
+		{ModelName: "on-offer", EnableGroup: []string{"default"}, OfficialDiscount: discount},
+		{ModelName: "offer-ended", EnableGroup: []string{"default"}, OfficialDiscount: discount},
+		{ModelName: "no-discount", EnableGroup: []string{"default"}},
+	}
+	square := &operation_setting.ModelSquareSetting{
+		DiscountBadgeEnabled: true,
+		PromotionEndsAt:      map[string]int64{"on-offer": now + 3600, "offer-ended": now - 1, "no-discount": now + 3600},
+	}
+	usable := map[string]string{"default": "Default"}
+
+	shown := filterPricingByUsableGroups(pricing, usable, square)
+	require.Len(t, shown, 3)
+	assert.Equal(t, now+3600, shown[0].PromotionEndsAt)
+	assert.Zero(t, shown[1].PromotionEndsAt, "an ended offer is not sent")
+	assert.Zero(t, shown[2].PromotionEndsAt, "an offer only labels a discount badge")
+
+	square.DiscountBadgeEnabled = false
+	hidden := filterPricingByUsableGroups(pricing, usable, square)
+	assert.Nil(t, hidden[0].OfficialDiscount)
+	assert.Zero(t, hidden[0].PromotionEndsAt, "no offer is sent while discount badges are off")
+	assert.Same(t, discount, pricing[0].OfficialDiscount, "the shared pricing cache is not changed")
+}
+
+func TestModelPromotionEndNotice(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			square := operation_setting.GetModelSquareSetting()
+			previous := *square
+			refs := reference_pricing_setting.ToJSONString()
+			t.Cleanup(func() {
+				*square = previous
+				require.NoError(t, reference_pricing_setting.UpdateByJSONString(refs))
+				model.InvalidatePricingCache()
+			})
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"expired-model":0.5}`))
+			require.NoError(t, reference_pricing_setting.UpdateByJSONString(`{"expired-model":{"model_price":1}}`))
+			require.NoError(t, db.Create(&model.Ability{Model: "expired-model", Group: "default", ChannelId: 1, Enabled: true}).Error)
+			model.InvalidatePricingCache()
+			require.NoError(t, db.Save(&model.Option{Key: operation_setting.PromotionEndNotifiedKey, Value: ""}).Error)
+			require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.PromotionEndsAtKey: `{"expired-model":100,"future-model":200}`}))
+			calls := 0
+			delivered := 0
+			notify := func(kind string, render func(string) (string, string)) int {
+				calls++
+				assert.Equal(t, model.SystemTaskTypePromotionNotice, kind)
+				title, body := render("en")
+				assert.Equal(t, "Model offers have ended", title)
+				assert.Contains(t, body, "base price is still below the official price for expired-model")
+				assert.NotContains(t, body, "future-model")
+				return delivered
+			}
+			ctx := t.Context()
+			_, err := notifyEndedModelPromotions(ctx, 99, notify)
+			require.NoError(t, err)
+			_, err = notifyEndedModelPromotions(ctx, 100, notify)
+			require.Error(t, err)
+			delivered = 1
+			names, err := notifyEndedModelPromotions(ctx, 101, notify)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"expired-model"}, names)
+			names, err = notifyEndedModelPromotions(ctx, 102, notify)
+			require.NoError(t, err)
+			assert.Empty(t, names)
+			require.NoError(t, model.UpdateOptionsBulk(map[string]string{operation_setting.PromotionEndsAtKey: `{"expired-model":150,"future-model":200}`}))
+			names, err = notifyEndedModelPromotions(ctx, 150, notify)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"expired-model"}, names)
+			assert.Equal(t, 3, calls)
+			assert.Equal(t, 0.5, pricingByModelName(model.GetPricing())["expired-model"].ModelPrice)
+		})
+	}
+}
+
+func TestModelReferencePricingAdminPreview(t *testing.T) {
+	savedRefs, savedPrices := reference_pricing_setting.ToJSONString(), ratio_setting.ModelPrice2JSONString()
+	settings := operation_setting.GetModelSquareSetting()
+	badges := settings.DiscountBadgeEnabled
+	t.Cleanup(func() {
+		settings.DiscountBadgeEnabled = badges
+		require.NoError(t, reference_pricing_setting.UpdateByJSONString(savedRefs))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+		model.InvalidatePricingCache()
+	})
+	settings.DiscountBadgeEnabled = false
+	require.NoError(t, reference_pricing_setting.UpdateByJSONString(`{"gpt-4o-gizmo-*":{"alias_of":"official"},"official":{"model_price":2,"source":"models.dev 价格预设(-101)"},"free":{"model_price":1},"unlisted":{"model_price":4}}`))
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-4o-gizmo-*":2.5,"free":0,"unlisted":1}`))
+			require.NoError(t, db.Create(&[]model.Ability{{Model: "gpt-4o-gizmo-demo", Group: "default", ChannelId: 1, Enabled: true}, {Model: "free", Group: "default", ChannelId: 1, Enabled: true}}).Error)
+			model.InvalidatePricingCache()
+			var res struct {
+				Success  bool
+				Data     map[string]reference_pricing_setting.Entry
+				Previews map[string]struct {
+					ReferenceModel string   `json:"reference_model"`
+					Source         string   `json:"source"`
+					BaseRatio      *float64 `json:"base_ratio"`
+				}
+			}
+			modelManagementRequest(t, GetModelReferencePricing, http.MethodGet, "/api/option/model_reference_pricing", nil, &res)
+			require.True(t, res.Success)
+			assert.NotContains(t, res.Data, "gpt-4o-gizmo-demo")
+			for name, ratio := range map[string]float64{"gpt-4o-gizmo-demo": 1.25, "free": 0, "unlisted": 0.25} {
+				require.NotNil(t, res.Previews[name].BaseRatio, name)
+				assert.Equal(t, ratio, *res.Previews[name].BaseRatio)
+			}
+			assert.Equal(t, "official", res.Previews["gpt-4o-gizmo-demo"].ReferenceModel)
+			assert.Equal(t, reference_pricing_setting.ModelsDevPresetName+"(-101)", res.Previews["gpt-4o-gizmo-demo"].Source)
+			assert.Contains(t, res.Previews, "official")
+			assert.Nil(t, res.Previews["official"].BaseRatio)
+			public := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))
+			require.Contains(t, public, "gpt-4o-gizmo-demo")
+			assert.Nil(t, public["gpt-4o-gizmo-demo"].OfficialDiscount)
+			assert.NotContains(t, public, "unlisted")
+		})
+	}
+}
+
+func TestTextPricingDiscountAgreesWithActiveBilling(t *testing.T) {
+	settings := operation_setting.GetModelSquareSetting()
+	savedBadges, savedRefs, savedUnit := settings.DiscountBadgeEnabled, reference_pricing_setting.ToJSONString(), common.QuotaPerUnit
+	t.Cleanup(func() {
+		settings.DiscountBadgeEnabled, common.QuotaPerUnit = savedBadges, savedUnit
+		require.NoError(t, reference_pricing_setting.UpdateByJSONString(savedRefs))
+		model.InvalidatePricingCache()
+	})
+	settings.DiscountBadgeEnabled = true
+	require.NoError(t, reference_pricing_setting.UpdateByJSONString(`{
+		"text-ratio":{"model_ratio":1,"completion_ratio":2,"cache_ratio":0.25},
+		"text-ratio@effort:high":{"alias_of":"text-ratio"},
+		"text-ratio@thinking:off":{"model_ratio":1,"completion_ratio":2},
+		"text-call@effort:high":{"model_price":1},
+		"text-expression":{"alias_of":"text-ratio"},
+		"text-missing":{"alias_of":"text-ratio"},
+		"text-blank":{"model_price":1}
+	}`))
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.SystemTask{}))
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"text-ratio":0.5,"text-missing":0.5}`))
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"text-blank":0.5,"text-call":0.25}`))
+			require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"text-ratio":2}`))
+			require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(`{"text-ratio":0.25}`))
+			withTieredBillingConfig(t, map[string]string{"text-expression": "tiered_expr", "text-missing": "tiered_expr", "text-blank": "tiered_expr"},
+				map[string]string{"text-expression": `tier("site", p + c*2 + cr*0.25)`, "text-blank": "  "})
+			for _, name := range []string{"text-ratio", "text-ratio@effort:high", "text-ratio@thinking:off", "text-call@effort:high", "text-expression", "text-missing", "text-blank"} {
+				require.NoError(t, db.Create(&model.Ability{Model: name, Group: "default", ChannelId: 1, Enabled: true}).Error)
+			}
+			for _, tc := range []struct {
+				unit  int
+				ratio float64
+			}{{500000, 0.5}, {250000, 1}} {
+				require.NoError(t, model.UpdateOption("QuotaPerUnit", fmt.Sprint(tc.unit)))
+				var catalog struct {
+					QuotaPerUnit float64 `json:"quota_per_unit"`
+					Data         []model.Pricing
+				}
+				modelManagementRequest(t, GetPricing, http.MethodGet, "/api/pricing", nil, &catalog)
+				assert.EqualValues(t, tc.unit, catalog.QuotaPerUnit)
+				public := pricingByModelName(catalog.Data)
+				var admin struct {
+					Previews map[string]model.ReferencePricePreview
+				}
+				modelManagementRequest(t, GetModelReferencePricing, http.MethodGet, "/api/option/model_reference_pricing", nil, &admin)
+				for name, want := range map[string]float64{"text-ratio": tc.ratio, "text-ratio@effort:high": tc.ratio, "text-expression": 0.5} {
+					discount := public[name].OfficialDiscount
+					require.NotNil(t, discount, name)
+					assert.Equal(t, want, discount.Ratio, name)
+					assert.Equal(t, map[string]float64{"input": want, "output": want, "cache_read": want}, discount.Components, name)
+					assert.Equal(t, map[string]float64{"input": 2, "output": 4, "cache_read": 0.5}, discount.Official, name)
+					require.NotNil(t, admin.Previews[name].BaseRatio, name)
+					assert.Equal(t, want, *admin.Previews[name].BaseRatio, name)
+				}
+				call := public["text-call@effort:high"]
+				assert.Equal(t, 1, call.QuotaType)
+				assert.Equal(t, 0.25, call.ModelPrice)
+				require.NotNil(t, call.OfficialDiscount)
+				assert.Equal(t, 0.25, call.OfficialDiscount.Ratio)
+				require.NotNil(t, admin.Previews[call.ModelName].BaseRatio)
+				assert.Equal(t, 0.25, *admin.Previews[call.ModelName].BaseRatio)
+				partial := public["text-ratio@thinking:off"]
+				require.NotNil(t, partial.CacheRatio)
+				assert.Equal(t, 0.25, *partial.CacheRatio)
+				assert.Nil(t, partial.OfficialDiscount)
+				require.Contains(t, admin.Previews, partial.ModelName)
+				assert.Nil(t, admin.Previews[partial.ModelName].BaseRatio)
+				for _, name := range []string{"text-missing", "text-blank"} {
+					require.Contains(t, public, name)
+					assert.Equal(t, "tiered_expr", public[name].BillingMode, name)
+					assert.Empty(t, public[name].BillingExpr, name)
+					assert.Nil(t, public[name].OfficialDiscount, name)
+					require.Contains(t, admin.Previews, name)
+					assert.Nil(t, admin.Previews[name].BaseRatio, name)
+				}
+			}
+		})
+	}
+}
+
+func TestTextDiscountMatchesSettledUsage(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+	square := operation_setting.GetModelSquareSetting()
+	global := model_setting.GetGlobalSettings()
+	previousBlacklist := global.ThinkingModelBlacklist
+	previousBadges, previousReferences := square.DiscountBadgeEnabled, reference_pricing_setting.ToJSONString()
+	previousUnit, previousGroups := common.QuotaPerUnit, ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		global.ThinkingModelBlacklist = previousBlacklist
+		square.DiscountBadgeEnabled, common.QuotaPerUnit = previousBadges, previousUnit
+		require.NoError(t, reference_pricing_setting.UpdateByJSONString(previousReferences))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups))
+		model.InvalidatePricingCache()
+	})
+	global.ThinkingModelBlacklist = nil
+	square.DiscountBadgeEnabled, common.QuotaPerUnit = true, 500000
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	const requested = "qwen3-max@thinking:on@effort:high"
+	const canonical = "qwen3-max@effort:high@thinking:on"
+	expressions := map[string]string{
+		requested:     `tier("requested", p + c)`,
+		canonical:     `tier("canonical", p * 2 + c * 2)`,
+		"text-cache":  `len > 2000 ? tier("long", cr * 5) : tier("short", p * 0)`,
+		"text-output": `tier("text", c * 3)`,
+		"text-free":   `tier("free", p * 0 + c * 0)`,
+	}
+	modes := map[string]string{}
+	for name := range expressions {
+		modes[name] = "tiered_expr"
+	}
+	withTieredBillingConfig(t, modes, expressions)
+	require.NoError(t, reference_pricing_setting.UpdateByJSONString(`{
+		"qwen3-max@thinking:on@effort:high":{"alias_of":"quoted-text"},
+		"qwen3-max@effort:high@thinking:on":{"model_ratio":4,"completion_ratio":1},
+		"quoted-text":{"model_ratio":1,"completion_ratio":1},
+		"text-cache":{"alias_of":"quoted-text"},
+		"text-free":{"alias_of":"quoted-text"},
+		"text-output":{"model_ratio":1}
+	}`))
+	for _, name := range []string{requested, "text-cache", "text-output", "text-free"} {
+		require.NoError(t, db.Create(&model.Ability{Model: name, Group: "default", ChannelId: 1, Enabled: true}).Error)
+	}
+	catalogue := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))
+	var admin struct {
+		Previews map[string]model.ReferencePricePreview
+	}
+	modelManagementRequest(t, GetModelReferencePricing, http.MethodGet, "/api/option/model_reference_pricing", nil, &admin)
+	assert.Equal(t, "quoted-text", admin.Previews[requested].ReferenceModel)
+
+	cached := dto.Usage{PromptTokens: 1_000_000, TotalTokens: 1_000_000}
+	cached.PromptTokensDetails.CachedTokens = cached.PromptTokens
+	for _, tc := range []struct {
+		name  string
+		usage dto.Usage
+		usd   float64
+		ratio *float64
+	}{
+		{requested, dto.Usage{PromptTokens: 1_000_000, TotalTokens: 1_000_000}, 2, new(1.0)},
+		{"text-cache", cached, 5, nil},
+		{"text-output", dto.Usage{CompletionTokens: 1_000_000, TotalTokens: 1_000_000}, 3, nil},
+		{"text-free", cached, 0, new(0.0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{OriginModelName: tc.name, UsingGroup: "default"}
+			_, err := helper.ModelPriceHelper(ctx, info, tc.usage.PromptTokens, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			require.NotNil(t, info.TieredBillingSnapshot)
+			expr := info.TieredBillingSnapshot.ExprString
+			params := service.BuildTieredTokenParams(&tc.usage, false, billingexpr.UsedVars(expr))
+			settled, quota, result := service.TryTieredSettle(info, params)
+			require.True(t, settled)
+			require.NotNil(t, result)
+			assert.Equal(t, tc.usd, float64(quota)/common.QuotaPerUnit)
+			require.Contains(t, catalogue, tc.name)
+			assert.Equal(t, expr, catalogue[tc.name].BillingExpr)
+			require.Contains(t, admin.Previews, tc.name)
+			assert.Equal(t, tc.ratio, admin.Previews[tc.name].BaseRatio)
+			discount := catalogue[tc.name].OfficialDiscount
+			if tc.ratio == nil {
+				assert.Nil(t, discount)
+				return
+			}
+			require.NotNil(t, discount)
+			assert.Equal(t, *tc.ratio, discount.Ratio)
+		})
+	}
+
+	t.Run("changing a reasoning exemption refreshes the published price", func(t *testing.T) {
+		require.NoError(t, model.UpdateOption("global.thinking_model_blacklist", fmt.Sprintf("[%q]", requested)))
+		updated := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))[requested]
+		assert.Equal(t, expressions[requested], updated.BillingExpr)
+		require.NotNil(t, updated.OfficialDiscount)
+		assert.Equal(t, 0.5, updated.OfficialDiscount.Ratio)
+		modelManagementRequest(t, GetModelReferencePricing, http.MethodGet, "/api/option/model_reference_pricing", nil, &admin)
+		require.NotNil(t, admin.Previews[requested].BaseRatio)
+		assert.Equal(t, 0.5, *admin.Previews[requested].BaseRatio)
+	})
 }

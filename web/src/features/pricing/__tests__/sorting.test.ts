@@ -237,3 +237,92 @@ describe('model order sorting', () => {
     ])
   })
 })
+
+describe('discount sorting and filtering', () => {
+  function discounted(
+    modelName: string,
+    ratio: number | null,
+    overrides: Partial<PricingModel> = {}
+  ): PricingModel {
+    return pricingModel(modelName, {
+      enable_groups: ['default', 'vip'],
+      group_ratio: { default: 1, vip: 2 },
+      discount_badge_threshold: 0.95,
+      official_discount:
+        ratio === null
+          ? null
+          : {
+              ratio,
+              components: { input: ratio },
+              official: { input: 2 },
+              reference_model: modelName,
+            },
+      ...overrides,
+    })
+  }
+  const catalog = [
+    discounted('no-reference', null),
+    discounted('half-price', 0.5),
+    discounted('fifth-price', 0.2),
+    // Only sold in the vip group, which doubles the price to 0.3.
+    discounted('vip-group', 0.15, { enable_groups: ['vip'] }),
+  ]
+
+  test('lists the biggest discount first and models without one last', () => {
+    expect(
+      sortModels(catalog, SORT_OPTIONS.DISCOUNT).map((m) => m.model_name)
+    ).toEqual(['fifth-price', 'vip-group', 'half-price', 'no-reference'])
+  })
+
+  test('ranks discounts by the price in the selected group', () => {
+    // In the vip group fifth-price costs 0.4 and half-price loses its discount.
+    expect(
+      sortModels(catalog, SORT_OPTIONS.DISCOUNT, undefined, {
+        selectedGroup: 'vip',
+      }).map((m) => m.model_name)
+    ).toEqual(['vip-group', 'fifth-price', 'no-reference', 'half-price'])
+  })
+
+  test('keeps only discounted models when the link asks for them', () => {
+    vi.mocked(useSearch).mockReturnValue({ discount: 'discounted' })
+
+    const { result } = renderHook(() => useFilters(catalog))
+
+    expect(result.current.discountedCount).toBe(3)
+    expect(result.current.activeFilterCount).toBe(1)
+    expect(result.current.filteredModels.map((m) => m.model_name)).toEqual([
+      'fifth-price',
+      'half-price',
+      'vip-group',
+    ])
+  })
+
+  test('counts discounts at the recharge price', () => {
+    vi.mocked(useSearch).mockReturnValue({ rechargePrice: true })
+
+    // Recharging doubles every price: half-price reaches the official price.
+    const { result } = renderHook(() =>
+      useFilters(catalog, undefined, { priceRate: 14, usdExchangeRate: 7 })
+    )
+
+    expect(result.current.discountedCount).toBe(2)
+  })
+
+  test('ignores the discount filter and sort from a link while badges are off', () => {
+    vi.mocked(useSearch).mockReturnValue({
+      discount: 'discounted',
+      sort: SORT_OPTIONS.DISCOUNT,
+    })
+    const plain = catalog.map((model) => ({
+      ...model,
+      discount_badge_threshold: undefined,
+    }))
+
+    const { result } = renderHook(() => useFilters(plain))
+
+    expect(result.current.discountEnabled).toBe(false)
+    expect(result.current.sortBy).toBe(SORT_OPTIONS.RECOMMENDED)
+    expect(result.current.hasActiveFilters).toBe(false)
+    expect(result.current.filteredModels).toHaveLength(4)
+  })
+})

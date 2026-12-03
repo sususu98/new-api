@@ -34,7 +34,10 @@ export function getBillingModeLabelKey(
   // Task-usage models badge as one business category; the metering unit
   // ($/1M token, $/credit, $/second) is already carried by the price line.
   if (hasTaskUsageSchema(model)) return 'Task billing'
-  if (isDynamicPricingModel(model)) return 'Dynamic Pricing'
+  const dynamic = model.billing_plugin_variants?.length
+    ? isDynamicPricingModel(model)
+    : model.billing_mode === 'tiered_expr'
+  if (dynamic) return 'Dynamic Pricing'
   if (isTokenBasedModel(model)) return 'Token-based'
   return 'Per Request'
 }

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/reference_pricing_setting"
 	"github.com/QuantumNous/new-api/types"
 )
 
@@ -54,6 +56,12 @@ type Pricing struct {
 	// pay the model-level price: chat requests to a plugin relaying the model,
 	// or requests to ordinary channels.
 	OrdinaryPricing bool `json:"ordinary_pricing,omitempty"`
+	// OfficialDiscount compares the site price with the imported official
+	// reference price. It is display data and plays no part in billing.
+	OfficialDiscount *PricingDiscount `json:"official_discount,omitempty"`
+	// PromotionEndsAt is when the model's limited-time offer ends. It is set
+	// per request, never in the shared pricing cache.
+	PromotionEndsAt int64 `json:"promotion_ends_at,omitempty"`
 }
 
 type PricingVendor struct {
@@ -63,12 +71,18 @@ type PricingVendor struct {
 	Icon        string `json:"icon,omitempty"`
 }
 
+// PricingCatalog keeps the published prices and their quota-to-USD conversion together.
+type PricingCatalog struct {
+	Models             []Pricing
+	Vendors            []PricingVendor
+	SupportedEndpoints map[string]common.EndpointInfo
+	QuotaPerUnit       float64
+}
+
 var (
-	pricingMap           []Pricing
-	vendorsList          []PricingVendor
-	supportedEndpointMap map[string]common.EndpointInfo
-	lastGetPricingTime   time.Time
-	updatePricingLock    sync.Mutex
+	cachedPricing      PricingCatalog
+	lastGetPricingTime time.Time
+	updatePricingLock  sync.RWMutex
 
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
 	modelEnableGroups     = make(map[string][]string)
@@ -81,36 +95,56 @@ var (
 	modelSupportEndpointsLock = sync.RWMutex{}
 )
 
-func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
-		}
+func pricingQuotaPerUnit() float64 {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	unit := common.QuotaPerUnit
+	if unit <= 0 || math.IsNaN(unit) || math.IsInf(unit, 0) {
+		return 0
 	}
-	return pricingMap
+	return unit
+}
+
+// The caller holds updatePricingLock while checking the catalog.
+func pricingCacheCurrent(unit float64) bool {
+	return len(cachedPricing.Models) > 0 && cachedPricing.QuotaPerUnit == unit && time.Since(lastGetPricingTime) <= time.Minute
+}
+
+func GetPricingCatalog() PricingCatalog {
+	unit := pricingQuotaPerUnit()
+	updatePricingLock.RLock()
+	if pricingCacheCurrent(unit) {
+		catalog := cachedPricing
+		updatePricingLock.RUnlock()
+		return catalog
+	}
+	updatePricingLock.RUnlock()
+
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+	if !pricingCacheCurrent(unit) {
+		modelSupportEndpointsLock.Lock()
+		defer modelSupportEndpointsLock.Unlock()
+		updatePricing(unit)
+	}
+	return cachedPricing
+}
+
+func GetPricing() []Pricing {
+	return GetPricingCatalog().Models
 }
 
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
 
-	pricingMap = nil
-	vendorsList = nil
+	cachedPricing = PricingCatalog{}
 	lastGetPricingTime = time.Time{}
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
 func GetVendors() []PricingVendor {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		// 保证先刷新一次
-		GetPricing()
-	}
-	return vendorsList
+	return GetPricingCatalog().Vendors
 }
 
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
@@ -214,7 +248,7 @@ func appendPricingEndpoint(endpoints []string, endpoint string) []string {
 	return append(endpoints, endpoint)
 }
 
-func updatePricing() {
+func updatePricing(quotaPerUnit float64) {
 	//modelRatios := common.GetModelRatios()
 	enableAbilities, err := GetAllEnableAbilityWithChannels()
 	if err != nil {
@@ -242,7 +276,7 @@ func updatePricing() {
 	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
 
 	// 构建对前端友好的供应商列表
-	vendorsList = make([]PricingVendor, 0, len(vendorMap))
+	vendorsList := make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
 		vendorsList = append(vendorsList, PricingVendor{
 			ID:          v.Id,
@@ -323,7 +357,7 @@ func updatePricing() {
 	}
 
 	// 构建全局 supportedEndpointMap（默认 + 自定义覆盖）
-	supportedEndpointMap = make(map[string]common.EndpointInfo)
+	supportedEndpointMap := make(map[string]common.EndpointInfo)
 	// 1. 默认端点
 	for _, endpoints := range modelSupportEndpointTypes {
 		for _, et := range endpoints {
@@ -361,7 +395,9 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	pricingMap := make([]Pricing, 0, len(modelGroupsMap))
+	references := reference_pricing_setting.GetCopy()
+	now := time.Now()
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
@@ -380,100 +416,10 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
-		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
-		if findPrice {
-			pricing.ModelPrice = modelPrice
-			pricing.QuotaType = 1
-		} else {
-			modelRatio, _, _ := ratio_setting.GetModelRatio(model)
-			pricing.ModelRatio = modelRatio
-			pricing.CompletionRatio = ratio_setting.GetCompletionRatio(model)
-			pricing.QuotaType = 0
-		}
-		if cacheRatio, ok := ratio_setting.GetCacheRatio(model); ok {
-			pricing.CacheRatio = &cacheRatio
-		}
-		if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(model); ok {
-			pricing.CreateCacheRatio = &createCacheRatio
-		}
-		if imageRatio, ok := ratio_setting.GetImageRatio(model); ok {
-			pricing.ImageRatio = &imageRatio
-		}
-		if ratio_setting.ContainsAudioRatio(model) {
-			audioRatio := ratio_setting.GetAudioRatio(model)
-			pricing.AudioRatio = &audioRatio
-		}
-		if ratio_setting.ContainsAudioCompletionRatio(model) {
-			audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(model)
-			pricing.AudioCompletionRatio = &audioCompletionRatio
-		}
-		if billingMode := billing_setting.GetBillingMode(model); billingMode == "tiered_expr" {
-			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
-				pricing.BillingMode = billingMode
-				pricing.BillingExpr = expr
-			}
-		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
-			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
-				if expr, ok := billing_setting.GetBillingExpr(target.Declared); ok && strings.TrimSpace(expr) != "" {
-					pricing.BillingMode = tailMode
-					pricing.BillingExpr = expr
-				}
-			}
-		}
-		usageModel := model
-		plugin, ok := pluginGeneration.GetByModel(model)
-		if !ok {
-			if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved {
-				plugin, ok = pluginGeneration.Get(target.PluginKey)
-				usageModel = target.Declared
-			}
-		}
-		if ok && plugin != nil {
-			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
-			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
-			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
-		}
-		providers := pluginGeneration.PluginsByModel(model)
-		hasProviderOverride, relayed := false, false
-		for _, provider := range providers {
-			if _, configured := billing_setting.GetPluginBillingExpr(provider.Meta.Key, model); configured {
-				hasProviderOverride = true
-			}
-			relayed = relayed || provider.Meta.RelaysModel(model)
-		}
-		// The model-level price may be only a chat price: a provider also
-		// relays the model, or the expression reads chat request quantities.
-		// List the providers so those whose tasks it cannot price show as
-		// unconfigured.
-		tieredModel := pricing.BillingMode == billing_setting.BillingModeTieredExpr
-		if hasProviderOverride || relayed || tieredModel && (len(providers) >= 2 || billingexpr.UsesChatQuantities(pricing.BillingExpr)) {
-			_, defaultPrice := ratio_setting.GetDefaultModelPriceMap()[model]
-			perCall := pricing.QuotaType == 1 || defaultPrice
-			for _, provider := range providers {
-				schema, examples := provider.Meta.UsageForModel(model)
-				if schema == nil {
-					schema = map[string]jsplugin.UsageFieldSchema{}
-				}
-				expression, overridden, hasExpression := billing_setting.ResolveTaskBillingExpr(provider.Meta.Key, model, "")
-				relaysModel := provider.Meta.RelaysModel(model)
-				mode := billing_setting.BillingModeRatio
-				// Inherited ratio pricing prices the provider's tasks per call
-				// only; with just a token ratio its tasks have no price.
-				if hasExpression || billing_setting.GetBillingMode(model) == billing_setting.BillingModeTieredExpr || relaysModel && !perCall {
-					mode = billing_setting.BillingModeTieredExpr
-				}
-				if mode == billing_setting.BillingModeTieredExpr && (!billing_setting.TaskExprCompatible(expression, schema) || !billing_setting.TaskPriceExpr(expression, overridden, relaysModel)) {
-					expression = ""
-				}
-				pricing.BillingPluginVariants = append(pricing.BillingPluginVariants, PricingPluginVariant{
-					PluginKey: provider.Meta.Key, PluginName: provider.Meta.Name, Icon: provider.Meta.Icon,
-					BillingExpr: expression, BillingMode: mode,
-					BillingUsageSchema: jsplugin.CloneUsageSchema(schema), BillingUsageExamples: jsplugin.CloneUsageExamples(examples),
-				})
-			}
-			// An expression reading u() prices tasks only; ordinary requests
-			// reject it.
-			pricing.OrdinaryPricing = (relayed || ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
+		siteModel := CatalogBillingModelName(pluginGeneration, model)
+		pricing.loadBillingDetails(siteModel, pluginGeneration, ordinaryChannelModels[model])
+		if reference, _, ok := reference_pricing_setting.ResolveFrom(references, model); ok {
+			pricing.OfficialDiscount = discountForReference(pricing, siteModel, reference, now, quotaPerUnit)
 		}
 		pricingMap = append(pricingMap, pricing)
 	}
@@ -493,10 +439,134 @@ func updatePricing() {
 	}
 	modelEnableGroupsLock.Unlock()
 
+	cachedPricing = PricingCatalog{
+		Models: pricingMap, Vendors: vendorsList,
+		SupportedEndpoints: supportedEndpointMap, QuotaPerUnit: quotaPerUnit,
+	}
 	lastGetPricingTime = time.Now()
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
-	return supportedEndpointMap
+	updatePricingLock.RLock()
+	defer updatePricingLock.RUnlock()
+	return cachedPricing.SupportedEndpoints
+}
+
+// CatalogBillingModelName uses the relay's price for ordinary models. Task
+// providers and their channel aliases look up prices under the served name.
+func CatalogBillingModelName(generation *jsplugin.RoutingGeneration, name string) string {
+	resolved := billing_setting.ResolveBillingModelName(name)
+	if resolved == name {
+		return name
+	}
+	if _, ok := generation.GetByModel(name); ok {
+		return name
+	}
+	if _, ok := ResolveTaskModelAlias(generation, name); ok {
+		return name
+	}
+	return resolved
+}
+
+// loadBillingDetails resolves the site's prices for both the public catalog
+// and the administrator's preview of models awaiting publication.
+func (pricing *Pricing) loadBillingDetails(siteModel string, pluginGeneration *jsplugin.RoutingGeneration, ordinaryChannel bool) {
+	model := pricing.ModelName
+	modelPrice, findPrice := ratio_setting.GetModelPrice(siteModel, false)
+	if findPrice {
+		pricing.ModelPrice = modelPrice
+		pricing.QuotaType = 1
+	} else {
+		modelRatio, _, _ := ratio_setting.GetModelRatio(siteModel)
+		pricing.ModelRatio = modelRatio
+		pricing.CompletionRatio = ratio_setting.GetCompletionRatio(siteModel)
+		pricing.QuotaType = 0
+	}
+	if cacheRatio, ok := ratio_setting.GetCacheRatio(siteModel); ok {
+		pricing.CacheRatio = &cacheRatio
+	}
+	if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(siteModel); ok {
+		pricing.CreateCacheRatio = &createCacheRatio
+	}
+	if imageRatio, ok := ratio_setting.GetImageRatio(siteModel); ok {
+		pricing.ImageRatio = &imageRatio
+	}
+	if ratio_setting.ContainsAudioRatio(siteModel) {
+		audioRatio := ratio_setting.GetAudioRatio(siteModel)
+		pricing.AudioRatio = &audioRatio
+	}
+	if ratio_setting.ContainsAudioCompletionRatio(siteModel) {
+		audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(siteModel)
+		pricing.AudioCompletionRatio = &audioCompletionRatio
+	}
+	billingModel := siteModel
+	mode := billing_setting.GetBillingMode(billingModel)
+	if mode != billing_setting.BillingModeTieredExpr {
+		if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
+			billingModel = target.Declared
+			mode = billing_setting.GetBillingMode(billingModel)
+		}
+	}
+	if mode == billing_setting.BillingModeTieredExpr {
+		pricing.BillingMode = mode
+		if expr, ok := billing_setting.GetBillingExpr(billingModel); ok && strings.TrimSpace(expr) != "" {
+			pricing.BillingExpr = expr
+		}
+	}
+	usageModel := model
+	plugin, ok := pluginGeneration.GetByModel(model)
+	if !ok {
+		if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved {
+			plugin, ok = pluginGeneration.Get(target.PluginKey)
+			usageModel = target.Declared
+		}
+	}
+	if ok && plugin != nil {
+		usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
+		pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
+		pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
+	}
+	providers := pluginGeneration.PluginsByModel(model)
+	hasProviderOverride, relayed := false, false
+	for _, provider := range providers {
+		if _, configured := billing_setting.GetPluginBillingExpr(provider.Meta.Key, model); configured {
+			hasProviderOverride = true
+		}
+		relayed = relayed || provider.Meta.RelaysModel(model)
+	}
+	// The model-level price may be only a chat price: a provider also
+	// relays the model, or the expression reads chat request quantities.
+	// List the providers so those whose tasks it cannot price show as
+	// unconfigured.
+	tieredModel := pricing.BillingMode == billing_setting.BillingModeTieredExpr
+	if hasProviderOverride || relayed || tieredModel && (len(providers) >= 2 || billingexpr.UsesChatQuantities(pricing.BillingExpr)) {
+		_, defaultPrice := ratio_setting.GetDefaultModelPriceMap()[model]
+		perCall := pricing.QuotaType == 1 || defaultPrice
+		for _, provider := range providers {
+			schema, examples := provider.Meta.UsageForModel(model)
+			if schema == nil {
+				schema = map[string]jsplugin.UsageFieldSchema{}
+			}
+			expression, overridden, hasExpression := billing_setting.ResolveTaskBillingExpr(provider.Meta.Key, model, "")
+			relaysModel := provider.Meta.RelaysModel(model)
+			mode := billing_setting.BillingModeRatio
+			// Inherited ratio pricing prices the provider's tasks per call
+			// only; with just a token ratio its tasks have no price.
+			if hasExpression || billing_setting.GetBillingMode(model) == billing_setting.BillingModeTieredExpr || relaysModel && !perCall {
+				mode = billing_setting.BillingModeTieredExpr
+			}
+			if mode == billing_setting.BillingModeTieredExpr && (!billing_setting.TaskExprCompatible(expression, schema) || !billing_setting.TaskPriceExpr(expression, overridden, relaysModel)) {
+				expression = ""
+			}
+			pricing.BillingPluginVariants = append(pricing.BillingPluginVariants, PricingPluginVariant{
+				PluginKey: provider.Meta.Key, PluginName: provider.Meta.Name, Icon: provider.Meta.Icon,
+				BillingExpr: expression, BillingMode: mode,
+				BillingUsageSchema: jsplugin.CloneUsageSchema(schema), BillingUsageExamples: jsplugin.CloneUsageExamples(examples),
+			})
+		}
+		// An expression reading u() prices tasks only; ordinary requests
+		// reject it.
+		pricing.OrdinaryPricing = (relayed || ordinaryChannel) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
+	}
 }

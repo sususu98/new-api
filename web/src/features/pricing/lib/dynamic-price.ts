@@ -152,10 +152,13 @@ export function isDynamicPricingModel(model: PricingModel): boolean {
   if (model.billing_plugin_variants?.length) {
     return model.billing_plugin_variants.some(
       (variant) =>
-        variant.billing_mode !== 'ratio' && Boolean(variant.billing_expr)
+        variant.billing_mode !== 'ratio' &&
+        Boolean(variant.billing_expr?.trim())
     )
   }
-  return model.billing_mode === 'tiered_expr' && Boolean(model.billing_expr)
+  return (
+    model.billing_mode === 'tiered_expr' && Boolean(model.billing_expr?.trim())
+  )
 }
 
 export function hasTaskUsageSchema(model: PricingModel): boolean {
@@ -166,19 +169,16 @@ export function isTaskUsagePricingModel(model: PricingModel): boolean {
   return model.billing_mode === 'tiered_expr' && hasTaskUsageSchema(model)
 }
 
-export function isUnconfiguredTaskUsageModel(model: PricingModel): boolean {
+export function isPricingUnconfigured(model: PricingModel): boolean {
   if (model.billing_plugin_variants?.length) {
     return model.billing_plugin_variants.every((variant) =>
       variant.billing_mode === 'ratio'
-        ? isUnconfiguredTaskUsageModel(withPluginPricing(model, variant))
-        : !variant.billing_expr
+        ? isPricingUnconfigured(withPluginPricing(model, variant))
+        : !variant.billing_expr?.trim()
     )
   }
-  return (
-    model.quota_type !== 1 &&
-    hasTaskUsageSchema(model) &&
-    !isDynamicPricingModel(model)
-  )
+  if (model.billing_mode === 'tiered_expr') return !model.billing_expr?.trim()
+  return model.quota_type !== 1 && hasTaskUsageSchema(model)
 }
 
 export function getTaskPricingUnit(
@@ -491,7 +491,7 @@ export function getDynamicPricingSummary(
       providerCount: variants.length >= 2 ? variants.length : undefined,
       hasUnconfiguredProviders: variants.some((variant) =>
         variant.billing_mode === 'ratio'
-          ? isUnconfiguredTaskUsageModel(withPluginPricing(model, variant))
+          ? isPricingUnconfigured(withPluginPricing(model, variant))
           : !variant.billing_expr
       ),
     }
