@@ -14,7 +14,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
+// filterPricingByUsableGroups keeps the models a viewer can use. The official
+// discount is left out unless the model square shows discount badges, and a
+// limited-time offer only labels a discount until it ends.
+func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string, square *operation_setting.ModelSquareSetting) []model.Pricing {
 	if len(pricing) == 0 {
 		return pricing
 	}
@@ -22,6 +25,7 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 		return []model.Pricing{}
 	}
 
+	now := common.GetTimestamp()
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
 		// The pricing cache is shared by all viewers.
@@ -33,6 +37,12 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 		}
 		if len(groups) > 0 {
 			item.EnableGroup = groups
+			if !square.DiscountBadgeEnabled {
+				item.OfficialDiscount = nil
+			}
+			if endsAt := square.PromotionEndsAt[item.ModelName]; item.OfficialDiscount != nil && endsAt > now {
+				item.PromotionEndsAt = endsAt
+			}
 			filtered = append(filtered, item)
 		}
 	}
@@ -42,7 +52,9 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 func GetPricing(c *gin.Context) {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	usableGroup := service.GetUserUsableGroups(userGroup)
-	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	squareSetting := operation_setting.ModelSquareSnapshot()
+	catalog := model.GetPricingCatalog()
+	pricing := filterPricingByUsableGroups(catalog.Models, usableGroup, &squareSetting)
 	groupRatio := ratio_setting.GetGroupRatioCopy()
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
@@ -56,26 +68,32 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
-	c.JSON(200, gin.H{
+	response := gin.H{
 		"success":            true,
 		"data":               pricing,
-		"vendors":            model.GetVendors(),
+		"vendors":            catalog.Vendors,
+		"quota_per_unit":     catalog.QuotaPerUnit,
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
-		"supported_endpoint": model.GetSupportedEndpointMap(),
+		"supported_endpoint": catalog.SupportedEndpoints,
 		"auto_groups":        service.GetUserAutoGroup(userGroup),
 		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
-	})
+	}
+	if squareSetting.DiscountBadgeEnabled {
+		response["discount_badge_threshold"] = squareSetting.DiscountBadgeThreshold
+	}
+	c.JSON(200, response)
 }
 
 type modelSquareUsage struct {
-	ModelName  string `json:"model_name"`
-	Icon       string `json:"icon,omitempty"`
-	VendorName string `json:"vendor_name,omitempty"`
-	VendorIcon string `json:"vendor_icon,omitempty"`
-	Requests   int64  `json:"requests"`
-	Tokens     int64  `json:"tokens"`
+	ModelName          string `json:"model_name"`
+	Icon               string `json:"icon,omitempty"`
+	VendorName         string `json:"vendor_name,omitempty"`
+	VendorIcon         string `json:"vendor_icon,omitempty"`
+	Requests           int64  `json:"requests"`
+	Tokens             int64  `json:"tokens"`
+	BelowOfficialPrice bool   `json:"below_official_price,omitempty"`
 }
 
 // GetModelSquareUsage lists every model of the model square, whichever group
@@ -106,12 +124,13 @@ func GetModelSquareUsage(c *gin.Context) {
 		vendor := vendors[item.VendorID]
 		total := usage[item.ModelName]
 		rows = append(rows, modelSquareUsage{
-			ModelName:  item.ModelName,
-			Icon:       item.Icon,
-			VendorName: vendor.Name,
-			VendorIcon: vendor.Icon,
-			Requests:   total.Requests,
-			Tokens:     total.Tokens,
+			ModelName:          item.ModelName,
+			Icon:               item.Icon,
+			VendorName:         vendor.Name,
+			VendorIcon:         vendor.Icon,
+			Requests:           total.Requests,
+			Tokens:             total.Tokens,
+			BelowOfficialPrice: item.OfficialDiscount != nil && item.OfficialDiscount.Ratio < 1,
 		})
 	}
 	common.ApiSuccess(c, rows)

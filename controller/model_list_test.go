@@ -448,11 +448,22 @@ func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
 
 func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	withSelfUseModeDisabled(t)
+	const inherited = "zz-tiered-visible-model@effort:high"
+	const rawOnly = "zz-unpriced-model@thinking:on@effort:high"
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"zz-tiered-empty-expr-model":0.1}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"zz-tiered-missing-expr-model":0.5}`))
 	withTieredBillingConfig(t, map[string]string{
+		rawOnly:                        "tiered_expr",
 		"zz-tiered-visible-model":      "tiered_expr",
 		"zz-tiered-empty-expr-model":   "tiered_expr",
 		"zz-tiered-missing-expr-model": "tiered_expr",
 	}, map[string]string{
+		rawOnly:                      `tier("unused", p + c)`,
 		"zz-tiered-visible-model":    `tier("base", p * 1 + c * 2)`,
 		"zz-tiered-empty-expr-model": "   ",
 	})
@@ -466,6 +477,8 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 		Status:   common.UserStatusEnabled,
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: inherited, ChannelId: 1, Enabled: true},
+		{Group: "default", Model: rawOnly, ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-tiered-visible-model", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-tiered-empty-expr-model", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-tiered-missing-expr-model", ChannelId: 1, Enabled: true},
@@ -480,6 +493,8 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	ListModels(ctx, constant.ChannelTypeOpenAI)
 
 	ids := decodeListModelsResponse(t, recorder)
+	assert.Contains(t, ids, inherited)
+	assert.NotContains(t, ids, rawOnly)
 	require.Contains(t, ids, "zz-tiered-visible-model")
 	require.NotContains(t, ids, "zz-tiered-empty-expr-model")
 	require.NotContains(t, ids, "zz-tiered-missing-expr-model")
@@ -493,12 +508,12 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 
 	emptyExprPricing, ok := pricingByName["zz-tiered-empty-expr-model"]
 	require.True(t, ok)
-	require.Empty(t, emptyExprPricing.BillingMode)
+	require.Equal(t, "tiered_expr", emptyExprPricing.BillingMode)
 	require.Empty(t, emptyExprPricing.BillingExpr)
 
 	missingExprPricing, ok := pricingByName["zz-tiered-missing-expr-model"]
 	require.True(t, ok)
-	require.Empty(t, missingExprPricing.BillingMode)
+	require.Equal(t, "tiered_expr", missingExprPricing.BillingMode)
 	require.Empty(t, missingExprPricing.BillingExpr)
 }
 
@@ -709,4 +724,31 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
+}
+
+func TestPricingShowsLimitedTimeOffersOnlyBesideActiveDiscounts(t *testing.T) {
+	now := common.GetTimestamp()
+	discount := &model.PricingDiscount{Ratio: 0.5}
+	pricing := []model.Pricing{
+		{ModelName: "on-offer", EnableGroup: []string{"default"}, OfficialDiscount: discount},
+		{ModelName: "offer-ended", EnableGroup: []string{"default"}, OfficialDiscount: discount},
+		{ModelName: "no-discount", EnableGroup: []string{"default"}},
+	}
+	square := &operation_setting.ModelSquareSetting{
+		DiscountBadgeEnabled: true,
+		PromotionEndsAt:      map[string]int64{"on-offer": now + 3600, "offer-ended": now - 1, "no-discount": now + 3600},
+	}
+	usable := map[string]string{"default": "Default"}
+
+	shown := filterPricingByUsableGroups(pricing, usable, square)
+	require.Len(t, shown, 3)
+	assert.Equal(t, now+3600, shown[0].PromotionEndsAt)
+	assert.Zero(t, shown[1].PromotionEndsAt, "an ended offer is not sent")
+	assert.Zero(t, shown[2].PromotionEndsAt, "an offer only labels a discount badge")
+
+	square.DiscountBadgeEnabled = false
+	hidden := filterPricingByUsableGroups(pricing, usable, square)
+	assert.Nil(t, hidden[0].OfficialDiscount)
+	assert.Zero(t, hidden[0].PromotionEndsAt, "no offer is sent while discount badges are off")
+	assert.Same(t, discount, pricing[0].OfficialDiscount, "the shared pricing cache is not changed")
 }

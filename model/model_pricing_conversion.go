@@ -34,14 +34,14 @@ type ModelPricingDescription struct {
 	BillingDetails LegacyBillingDetails `json:"billing_details"`
 }
 
-func legacyInputPricePerMillion(ratio float64) (decimal.Decimal, error) {
-	if common.QuotaPerUnit <= 0 || math.IsInf(common.QuotaPerUnit, 0) || math.IsNaN(common.QuotaPerUnit) {
+func legacyInputPricePerMillion(ratio, quotaPerUnit float64) (decimal.Decimal, error) {
+	if quotaPerUnit <= 0 || math.IsInf(quotaPerUnit, 0) || math.IsNaN(quotaPerUnit) {
 		return decimal.Zero, errors.New("invalid quota unit")
 	}
 	if ratio < 0 || math.IsInf(ratio, 0) || math.IsNaN(ratio) {
 		return decimal.Zero, errors.New("input ratio must be finite and non-negative")
 	}
-	return decimal.NewFromFloat(ratio).Mul(decimal.NewFromInt(1_000_000)).Div(decimal.NewFromFloat(common.QuotaPerUnit)), nil
+	return decimal.NewFromFloat(ratio).Mul(decimal.NewFromInt(1_000_000)).Div(decimal.NewFromFloat(quotaPerUnit)), nil
 }
 
 type LegacyPricingRule struct {
@@ -75,7 +75,7 @@ func ResolveLegacyBillingDetails(name string, effective, configured PricingValue
 	if !priced {
 		return details
 	}
-	base, err := legacyInputPricePerMillion(ratio)
+	base, err := legacyInputPricePerMillion(ratio, common.QuotaPerUnit)
 	if err != nil {
 		return details
 	}
@@ -335,7 +335,7 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 			return &ModelPricingConversion{UnsupportedReason: "Configure an input price before converting this model."}, nil
 		}
 		preview.CacheWriteMode = ResolveCacheWriteMode(name, draft)
-		base, err := legacyInputPricePerMillion(ratio)
+		base, err := legacyInputPricePerMillion(ratio, common.QuotaPerUnit)
 		if err != nil {
 			return nil, err
 		}
