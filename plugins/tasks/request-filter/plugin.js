@@ -3,10 +3,10 @@ export const meta = {
   key: "request-filter",
   name: { en: "Request filter", zh: "请求过滤" },
   description: {
-    en: "Rejects requests whose text matches a keyword or regular expression",
-    zh: "拒绝文本命中关键词或正则表达式的请求",
+    en: "Rejects requests whose text matches a keyword, regular expression, or multi-signal combination rule",
+    zh: "拒绝文本命中关键词、正则表达式或多信号组合规则的请求",
   },
-  version: "1.0.0",
+  version: "1.1.5",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -58,6 +58,113 @@ export const meta = {
               maxLength: 64,
               examples: ["internal-docs"],
             },
+            scope: {
+              type: "string",
+              title: { en: "Scope", zh: "扫描范围" },
+              description: {
+                en: "Which part of the request to scan; leave as all to scan everything",
+                zh: "扫描请求的哪一部分；默认 all 扫描全部，选 system_user 可跳过工具结果与助手历史",
+              },
+              enum: ["all", "no_tools", "system_user", "system", "user", "assistant", "tools"],
+              enumTitles: [
+                { en: "All", zh: "全部" },
+                { en: "Exclude tools", zh: "排除工具（系统/用户/助手）" },
+                { en: "System and user", zh: "系统提示与用户输入" },
+                { en: "System only", zh: "仅系统提示" },
+                { en: "User only", zh: "仅用户输入" },
+                { en: "Assistant only", zh: "仅助手历史" },
+                { en: "Tools only", zh: "仅工具定义与结果" },
+              ],
+              default: "all",
+            },
+          },
+        },
+      },
+      comboRules: {
+        type: "array",
+        title: { en: "Combination rules", zh: "多信号组合规则" },
+        description: {
+          en: "Reject when multiple signal groups or distinct patterns match in the same request",
+          zh: "同一请求同时命中多组信号或足够多不同特征时拒绝",
+        },
+        default: [],
+        maxItems: 200,
+        items: {
+          type: "object",
+          title: { en: "Combination rule", zh: "组合规则" },
+          required: ["signalA"],
+          properties: {
+            id: {
+              type: "string",
+              title: { en: "Rule ID", zh: "规则 ID" },
+              maxLength: 64,
+            },
+            scope: {
+              type: "string",
+              title: { en: "Scope", zh: "扫描范围" },
+              enum: ["all", "no_tools", "system_user", "system", "user", "assistant", "tools"],
+              enumTitles: [
+                { en: "All", zh: "全部" },
+                { en: "Exclude tools", zh: "排除工具（系统/用户/助手）" },
+                { en: "System and user", zh: "系统提示与用户输入" },
+                { en: "System only", zh: "仅系统提示" },
+                { en: "User only", zh: "仅用户输入" },
+                { en: "Assistant only", zh: "仅助手历史" },
+                { en: "Tools only", zh: "仅工具定义与结果" },
+              ],
+              default: "system_user",
+            },
+            type: {
+              type: "string",
+              title: { en: "Match type", zh: "匹配方式" },
+              enum: ["regex", "keyword"],
+              enumTitles: [
+                { en: "Regular expression", zh: "正则表达式" },
+                { en: "Keyword", zh: "关键词" },
+              ],
+              default: "regex",
+            },
+            caseSensitive: {
+              type: "boolean",
+              title: { en: "Case sensitive", zh: "区分大小写" },
+              default: false,
+            },
+            signalA: {
+              type: "string",
+              title: { en: "Signal group A (one per line)", zh: "信号组 A（每行一条）" },
+              minLength: 1,
+              maxLength: 32768,
+            },
+            minHitsA: {
+              type: "integer",
+              title: { en: "Min hits in A", zh: "A 组最少命中条数" },
+              minimum: 1,
+              default: 1,
+            },
+            signalB: {
+              type: "string",
+              title: { en: "Signal group B (optional, one per line)", zh: "信号组 B（可选，每行一条）" },
+              default: "",
+              maxLength: 32768,
+            },
+            minHitsB: {
+              type: "integer",
+              title: { en: "Min hits in B", zh: "B 组最少命中条数" },
+              minimum: 1,
+              default: 1,
+            },
+            signalC: {
+              type: "string",
+              title: { en: "Signal group C (optional, one per line)", zh: "信号组 C（可选，每行一条）" },
+              default: "",
+              maxLength: 32768,
+            },
+            minHitsC: {
+              type: "integer",
+              title: { en: "Min hits in C", zh: "C 组最少命中条数" },
+              minimum: 1,
+              default: 1,
+            },
           },
         },
       },
@@ -76,6 +183,15 @@ export const meta = {
         type: "boolean",
         title: { en: "Keywords are case sensitive", zh: "关键词区分大小写" },
         default: false,
+      },
+      normalizeObfuscation: {
+        type: "boolean",
+        title: { en: "Normalize obfuscation", zh: "抗混淆归一化" },
+        description: {
+          en: "Strip zero-width and hair spaces, normalize fullwidth/math letters and mixed homoglyphs before matching",
+          zh: "匹配前剥离零宽/发丝空格等不可见字符，并归一化全角/数学字体与混写同形字母",
+        },
+        default: true,
       },
       message: {
         type: "string",
@@ -123,22 +239,309 @@ export const meta = {
   ],
 };
 
-const TEXT_PART_TYPES = ["text", "input_text", "output_text"];
+const TEXT_PART_TYPES = ["text", "input_text", "output_text", "summary_text"];
 const MEDIA_PLACEHOLDER = /^\[media:\d+\]$/;
+
+// Fast-path detectors for obfuscation characters ONLY.
+// Deliberately exclude normal CJK punctuation (U+FF01..FF0F, U+FF1A..FF20, U+3000),
+// plain NBSP, standalone Greek math variables (alpha/beta/delta/sigma/pi), trademark
+// (U+2122), info icon (U+2139), and emoji variation selector U+FE0F when not attached
+// to word characters so large Chinese/English/Emoji/LaTeX coding prompts pay zero
+// duplicate-copy overhead.
+const OBFUSCATION_STRIP_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u2000-\u200f\u202a-\u202f\u205f-\u206f\u3164\ufeff\ufe00-\ufe0e\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\u2100-\u2121\u2123-\u2138\u213a-\u214f\u24b6-\u24e9\ufb00-\ufb06\ud835]/;
+const INVISIBLE_WORD_FE0F_RE = /[A-Za-z0-9\u0400-\u04ff\u4e00-\u9fff]\ufe0f[A-Za-z0-9\u0400-\u04ff\u4e00-\u9fff]/;
+const INVISIBLE_ALL_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u2000-\u200f\u202a-\u202f\u205f-\u206f\u3164\ufeff\ufe00-\ufe0f]+/g;
+const INVISIBLE_NONSPACE_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\ufe00-\ufe0f]+/g;
+const NARROW_SPACE_RE = /[\u2000-\u200a\u202f\u205f]/;
+const NARROW_SPACE_GLOBAL_RE = /[\u2000-\u200a\u202f\u205f]+/g;
+const FULLWIDTH_ALNUM_RE = /[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]/g;
+const COMPAT_LATIN_RE = /[\u2100-\u2121\u2123-\u2138\u213a-\u214f\u24b6-\u24e9\ufb00-\ufb06]/;
+const MATH_ALNUM_RE = /\ud835[\udc00-\udfff]/g;
+
+// Strip embedded data URI base64 payloads (e.g., data:image/png;base64,... inside
+// markdown/HTML/tool strings) that bypassed the host's top-level JSON string scanMedia.
+const EMBEDDED_DATA_BASE64_RE = /(data:[a-zA-Z0-9.+/-]{1,64}(?:;[a-zA-Z0-9.+-]{1,32}=[^;,\s]{1,64}){0,4};base64,)[A-Za-z0-9+/=_-]{256,}/g;
+// Detect large standalone raw base64 blobs inside tool outputs (e.g. screenshots or
+// binary files returned inside functionResponse.response without inlineData wrapper).
+const RAW_BASE64_THRESHOLD = 4096;
+const RAW_B64_STD_BODY_RE = /^[A-Za-z0-9+/]+$/;
+const RAW_B64_STD_FULL_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const RAW_B64_URL_BODY_RE = /^[A-Za-z0-9_-]+$/;
+const RAW_B64_URL_FULL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
+const HAS_UPPER_RE = /[A-Z]/;
+const HAS_LOWER_RE = /[a-z]/;
+const HAS_DIGIT_RE = /[0-9]/;
+const TOOLS_NORMALIZE_MAX_CHARS = 4096;
+
+// Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) ranges mapped to ASCII.
+const MATH_RANGES = [
+  [0x1d400, 26, 65], [0x1d41a, 26, 97], // Bold
+  [0x1d434, 26, 65], [0x1d44e, 26, 97], // Italic
+  [0x1d468, 26, 65], [0x1d482, 26, 97], // Bold Italic
+  [0x1d49c, 26, 65], [0x1d4b6, 26, 97], // Script
+  [0x1d4d0, 26, 65], [0x1d4ea, 26, 97], // Bold Script
+  [0x1d504, 26, 65], [0x1d51e, 26, 97], // Fraktur
+  [0x1d538, 26, 65], [0x1d552, 26, 97], // Double-struck
+  [0x1d56c, 26, 65], [0x1d586, 26, 97], // Bold Fraktur
+  [0x1d5a0, 26, 65], [0x1d5ba, 26, 97], // Sans-serif
+  [0x1d5d4, 26, 65], [0x1d5ee, 26, 97], // Sans-serif Bold
+  [0x1d608, 26, 65], [0x1d622, 26, 97], // Sans-serif Italic
+  [0x1d63c, 26, 65], [0x1d656, 26, 97], // Sans-serif Bold Italic
+  [0x1d670, 26, 65], [0x1d68a, 26, 97], // Monospace
+  [0x1d7ce, 10, 48], [0x1d7d8, 10, 48], [0x1d7e2, 10, 48], [0x1d7ec, 10, 48], [0x1d7f6, 10, 48], // Digits
+];
+
+// Common Cyrillic & Greek confusable lookalikes mapped to ASCII Latin.
+const HOMOGLYPH_MAP = {
+  "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+  "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+  "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+  "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+  "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T",
+  "\u0425": "X", "\u0423": "Y", "\u0406": "I", "\u0408": "J", "\u0405": "S",
+  "\u03b1": "a", "\u03b5": "e", "\u03bf": "o", "\u03c1": "p", "\u03ba": "k",
+  "\u03c4": "t", "\u03bd": "v", "\u03b9": "i", "\u03c7": "x",
+  "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I",
+  "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P",
+  "\u03a4": "T", "\u03a7": "X",
+};
+const HOMOGLYPH_CLASS = "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u0455\u043a\u043c\u043d\u0442\u0432\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0423\u0406\u0408\u0405\u03b1\u03b5\u03bf\u03c1\u03ba\u03c4\u03bd\u03b9\u03c7\u0391\u0392\u0395\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a7";
+const HOMOGLYPH_RE = new RegExp("[" + HOMOGLYPH_CLASS + "]", "g");
+// Only trigger homoglyph folding when a confusable char is directly adjacent to an
+// ASCII letter (e.g., "jаilbreak"), never on standalone Greek math symbols or pure Russian.
+const MIXED_HOMOGLYPH_RE = new RegExp("[A-Za-z][" + HOMOGLYPH_CLASS + "]|[" + HOMOGLYPH_CLASS + "][A-Za-z]");
+
+function normalizeWidthAndMath(text) {
+  let out = text;
+  if (FULLWIDTH_ALNUM_RE.test(out)) {
+    FULLWIDTH_ALNUM_RE.lastIndex = 0;
+    out = out.replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+  }
+  if (MATH_ALNUM_RE.test(out)) {
+    MATH_ALNUM_RE.lastIndex = 0;
+    out = out.replace(MATH_ALNUM_RE, (pair) => {
+      const cp = 0x10000 + ((pair.charCodeAt(0) - 0xd800) << 10) + (pair.charCodeAt(1) - 0xdc00);
+      for (const range of MATH_RANGES) {
+        if (cp >= range[0] && cp < range[0] + range[1]) {
+          return String.fromCharCode(range[2] + (cp - range[0]));
+        }
+      }
+      return pair;
+    });
+  }
+  if (COMPAT_LATIN_RE.test(out) && typeof out.normalize === "function") {
+    try {
+      out = out.normalize("NFKC");
+    } catch (_) {
+      // Ignore if the JS engine lacks NFKC support.
+    }
+  }
+  return out;
+}
+
+function foldHomoglyphs(text) {
+  return text.replace(HOMOGLYPH_RE, (ch) => HOMOGLYPH_MAP[ch] || ch);
+}
+
+// buildTextVariants returns up to 4 distinct representations of text:
+// 1) raw text (preserves exact script/Russian rules),
+// 2) stripped (removes zero-width/hair/narrow spaces + normalizes fullwidth/math/compat Latin),
+// 3) spaced (when narrow typographic spaces like U+200A replaced ASCII spaces between words),
+// 4) homoglyph-folded (when Cyrillic/Greek lookalikes are mixed directly into Latin words).
+function buildTextVariants(text, normalize) {
+  if (!normalize) return [text];
+  const hasObf = OBFUSCATION_STRIP_RE.test(text) || INVISIBLE_WORD_FE0F_RE.test(text);
+  const hasMixedRaw = !hasObf && MIXED_HOMOGLYPH_RE.test(text);
+  if (!hasObf && !hasMixedRaw) return [text];
+  const variants = [text];
+  const add = (candidate) => {
+    if (candidate && !variants.includes(candidate)) variants.push(candidate);
+  };
+  let base = text;
+  if (hasObf) {
+    base = normalizeWidthAndMath(text.replace(INVISIBLE_ALL_RE, ""));
+    add(base);
+    if (NARROW_SPACE_RE.test(text)) {
+      const spaced = normalizeWidthAndMath(text.replace(INVISIBLE_NONSPACE_RE, "").replace(NARROW_SPACE_GLOBAL_RE, " "));
+      add(spaced);
+    }
+  }
+  if (hasMixedRaw || MIXED_HOMOGLYPH_RE.test(base)) {
+    add(foldHomoglyphs(base));
+  }
+  return variants;
+}
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function pushText(texts, value) {
-  if (typeof value === "string" && value !== "" && !MEDIA_PLACEHOLDER.test(value)) texts.push(value);
+function hasBase64CharMix(sample) {
+  return HAS_UPPER_RE.test(sample) && HAS_LOWER_RE.test(sample) && HAS_DIGIT_RE.test(sample);
+}
+
+// isRawBase64Blob matches ONLY genuine large (>=4KB) raw base64 payloads:
+// either a single unbroken base64 token (no whitespace/newlines) or strict
+// fixed-width 64/76-char PEM/MIME-wrapped base64, using a consistent alphabet
+// (standard A-Za-z0-9+/ OR URL-safe A-Za-z0-9_-, never mixed) with uppercase,
+// lowercase, and digit entropy. Multi-line directory listings and code paths
+// fail the line-width and alphabet checks immediately.
+function isRawBase64Blob(text) {
+  if (text.length < RAW_BASE64_THRESHOLD) return false;
+  const head = text.slice(0, 128);
+  if (!hasBase64CharMix(head)) return false;
+
+  const firstNL = text.indexOf("\n");
+  if (firstNL === -1) {
+    if (text.indexOf("\r") !== -1) return false;
+    const mid = (text.length >> 1) - 64;
+    const midSlice = text.slice(mid, mid + 128);
+    const tail = text.slice(-128);
+    if (
+      RAW_B64_STD_BODY_RE.test(head) &&
+      RAW_B64_STD_BODY_RE.test(midSlice) &&
+      RAW_B64_STD_FULL_RE.test(tail) &&
+      text.length % 4 === 0 &&
+      RAW_B64_STD_FULL_RE.test(text)
+    ) {
+      return true;
+    }
+    if (
+      RAW_B64_URL_BODY_RE.test(head) &&
+      RAW_B64_URL_BODY_RE.test(midSlice) &&
+      RAW_B64_URL_FULL_RE.test(tail) &&
+      text.length % 4 !== 1 &&
+      RAW_B64_URL_FULL_RE.test(text)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  const width = firstNL > 0 && text.charCodeAt(firstNL - 1) === 13 ? firstNL - 1 : firstNL;
+  if (width !== 64 && width !== 76) return false;
+  const lines = text.split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length < 2) return false;
+
+  let allStd = true;
+  let allUrl = true;
+  let totalChars = 0;
+  for (let i = 0; i < lines.length - 1; i++) {
+    const line = lines[i];
+    if (line.length !== width) return false;
+    if (allStd && !RAW_B64_STD_BODY_RE.test(line)) allStd = false;
+    if (allUrl && !RAW_B64_URL_BODY_RE.test(line)) allUrl = false;
+    if (!allStd && !allUrl) return false;
+    totalChars += width;
+  }
+  const last = lines[lines.length - 1];
+  if (last.length === 0 || last.length > width) return false;
+  if (allStd && !RAW_B64_STD_FULL_RE.test(last)) allStd = false;
+  if (allUrl && !RAW_B64_URL_FULL_RE.test(last)) allUrl = false;
+  totalChars += last.length;
+  if (totalChars < RAW_BASE64_THRESHOLD) return false;
+  return (allStd && totalChars % 4 === 0) || (allUrl && totalChars % 4 !== 1);
+}
+
+function sanitizeText(value, scope) {
+  let text = value;
+  if (text.length >= 280 && text.includes(";base64,")) {
+    text = text.replace(EMBEDDED_DATA_BASE64_RE, "$1[media:stripped]");
+  }
+  if (scope === "tools" && isRawBase64Blob(text)) {
+    return "";
+  }
+  return text;
+}
+
+function jsonToolsReplacer(_key, val) {
+  if (typeof val === "string") {
+    if (MEDIA_PLACEHOLDER.test(val)) return undefined;
+    if (isRawBase64Blob(val)) return "[base64:stripped]";
+    if (val.length >= 280 && val.includes(";base64,")) {
+      return val.replace(EMBEDDED_DATA_BASE64_RE, "$1[media:stripped]");
+    }
+  }
+  return val;
+}
+
+function pushText(entries, value, scope) {
+  if (typeof value !== "string" || value === "" || MEDIA_PLACEHOLDER.test(value)) return;
+  const effectiveScope = scope || "user";
+  const cleaned = sanitizeText(value, effectiveScope);
+  if (cleaned !== "") {
+    entries.push({ text: cleaned, scope: effectiveScope });
+  }
 }
 
 // pushJSON adds a string as it is and any other value, such as a parameter
 // schema or the arguments of a tool call, as its JSON text.
-function pushJSON(texts, value) {
-  if (typeof value === "string") pushText(texts, value);
-  else if (value !== undefined && value !== null) pushText(texts, JSON.stringify(value));
+function pushJSON(entries, value, scope) {
+  if (typeof value === "string") pushText(entries, value, scope);
+  else if (value !== undefined && value !== null) {
+    const serialized = scope === "tools" ? JSON.stringify(value, jsonToolsReplacer) : JSON.stringify(value);
+    pushText(entries, serialized, scope);
+  }
+}
+
+function pushShortToolMeta(entries, obj) {
+  if (!isObject(obj)) return;
+  if (typeof obj.name === "string" && obj.name.length <= TOOLS_NORMALIZE_MAX_CHARS) {
+    pushText(entries, obj.name, "tools");
+  }
+  if (typeof obj.description === "string" && obj.description.length <= TOOLS_NORMALIZE_MAX_CHARS) {
+    pushText(entries, obj.description, "tools");
+  }
+}
+
+function collectToolItem(entries, tool) {
+  if (!isObject(tool)) {
+    pushJSON(entries, tool, "tools");
+    return;
+  }
+  const decls = Array.isArray(tool.functionDeclarations)
+    ? tool.functionDeclarations
+    : Array.isArray(tool.function_declarations)
+      ? tool.function_declarations
+      : null;
+  if (decls) {
+    for (const decl of decls) {
+      collectToolItem(entries, decl);
+    }
+    for (const key of Object.keys(tool)) {
+      if (key === "functionDeclarations" || key === "function_declarations") continue;
+      pushJSON(entries, tool[key], "tools");
+    }
+    return;
+  }
+  const serialized = JSON.stringify(tool, jsonToolsReplacer);
+  if (serialized !== undefined) {
+    pushText(entries, serialized, "tools");
+    if (serialized.length > TOOLS_NORMALIZE_MAX_CHARS) {
+      pushShortToolMeta(entries, tool);
+      if (isObject(tool.function)) pushShortToolMeta(entries, tool.function);
+      if (isObject(tool.custom)) pushShortToolMeta(entries, tool.custom);
+    }
+  }
+}
+
+// collectTools emits each tool declaration as its own entry so unrelated tools
+// in a large catalog never suppress anti-obfuscation on a short declaration.
+function collectTools(entries, tools) {
+  if (Array.isArray(tools)) {
+    for (const tool of tools) collectToolItem(entries, tool);
+  } else {
+    pushJSON(entries, tools, "tools");
+  }
+}
+
+function scopeForRole(role, fallback) {
+  if (role === "system" || role === "developer") return "system";
+  if (role === "assistant" || role === "model") return "assistant";
+  if (role === "tool" || role === "function") return "tools";
+  if (role === "user") return "user";
+  return fallback || "user";
 }
 
 // Message content: a string, or parts in the OpenAI, Responses, Claude or
@@ -160,214 +563,343 @@ const INTERACTIONS_RESULT_TYPES = [
   "google_search_result",
 ];
 
-function collectInteractionsResult(texts, result) {
+function collectInteractionsResult(entries, result) {
   if (typeof result === "string") {
-    pushText(texts, result);
+    pushText(entries, result, "tools");
   } else if (Array.isArray(result)) {
-    collectContent(texts, result, true);
+    collectContent(entries, result, "tools", true);
   } else if (isObject(result)) {
-    if (Array.isArray(result.items)) collectContent(texts, result.items, true);
-    else pushJSON(texts, result);
+    if (Array.isArray(result.items)) collectContent(entries, result.items, "tools", true);
+    else pushJSON(entries, result, "tools");
   }
 }
 
-function collectContent(texts, content, inToolResult) {
+function collectContent(entries, content, scope, inToolResult) {
+  const effectiveScope = inToolResult ? "tools" : (scope || "user");
   if (typeof content === "string") {
-    pushText(texts, content);
+    pushText(entries, content, effectiveScope);
     return;
   }
   if (isObject(content)) content = [content];
   if (!Array.isArray(content)) return;
   for (const part of content) {
     if (typeof part === "string") {
-      pushText(texts, part);
+      pushText(entries, part, effectiveScope);
       continue;
     }
     if (!isObject(part) || part.thought === true) continue;
     const call = part.functionCall || part.function_call;
     const response = part.functionResponse || part.function_response;
     if (typeof part.text === "string" && (part.type === undefined || TEXT_PART_TYPES.includes(part.type))) {
-      pushText(texts, part.text);
+      pushText(entries, part.text, effectiveScope);
+    } else if (typeof part.refusal === "string" && (part.type === undefined || part.type === "refusal")) {
+      pushText(entries, part.refusal, effectiveScope);
     } else if (part.type === "tool_use") {
-      pushText(texts, part.name);
-      pushJSON(texts, part.input);
+      pushText(entries, part.name, "tools");
+      pushJSON(entries, part.input, "tools");
     } else if (part.type === "tool_result") {
-      collectContent(texts, part.content, true);
+      collectContent(entries, part.content, "tools", true);
     } else if (part.type === "document" && isObject(part.source)) {
-      if (part.source.type === "text") pushText(texts, part.source.data);
-      else if (part.source.type === "content") collectContent(texts, part.source.content);
+      if (part.source.type === "text") pushText(entries, part.source.data, effectiveScope);
+      else if (part.source.type === "content") collectContent(entries, part.source.content, effectiveScope, inToolResult);
     } else if (isObject(call)) {
-      pushText(texts, call.name);
-      pushJSON(texts, call.args);
+      pushText(entries, call.name, "tools");
+      pushJSON(entries, call.args, "tools");
     } else if (isObject(response)) {
-      pushText(texts, response.name);
+      pushText(entries, response.name, "tools");
       if (isObject(response.response)) {
-        for (const value of Object.values(response.response)) pushJSON(texts, value);
+        for (const value of Object.values(response.response)) pushJSON(entries, value, "tools");
       }
     } else if (INTERACTIONS_CALL_TYPES.includes(part.type)) {
-      pushText(texts, part.name);
-      pushJSON(texts, part.arguments);
+      pushText(entries, part.name, "tools");
+      pushJSON(entries, part.arguments, "tools");
     } else if (INTERACTIONS_RESULT_TYPES.includes(part.type)) {
-      pushText(texts, part.name);
-      collectInteractionsResult(texts, part.result);
-    } else if (part.type === "thought") {
-      collectContent(texts, part.summary);
-      pushText(texts, part.thought);
+      pushText(entries, part.name, "tools");
+      collectInteractionsResult(entries, part.result);
+    } else if (part.type === "thought" || part.type === "reasoning") {
+      collectContent(entries, part.summary, "assistant", inToolResult);
+      pushText(entries, part.thought, "assistant");
     } else if (
       inToolResult &&
       part.type !== "image" &&
       !((part.type === "audio" || part.type === "video" || part.type === "document") && (part.data !== undefined || part.uri !== undefined))
     ) {
-      pushJSON(texts, part);
+      pushJSON(entries, part, "tools");
     }
   }
 }
 
-// Responses input items: messages, tool calls with their names, arguments or
-// input, and tool outputs.
+// Responses and Gemini Interactions input items: messages, nested steps,
+// model outputs, thoughts/reasoning, tool calls and tool outputs.
 const OUTPUT_ITEM_TYPES = ["function_call_output", "custom_tool_call_output", "local_shell_call_output"];
 
-function collectInputItems(texts, items) {
+function isToolItemType(type) {
+  return (
+    INTERACTIONS_CALL_TYPES.includes(type) ||
+    INTERACTIONS_RESULT_TYPES.includes(type) ||
+    type === "custom_tool_call" ||
+    OUTPUT_ITEM_TYPES.includes(type)
+  );
+}
+
+function scopeForInputItem(item, baseScope) {
+  if (isToolItemType(item.type)) return "tools";
+  if (item.type === "model_output" || item.type === "thought" || item.type === "reasoning") return "assistant";
+  if (item.type === "user_input") return scopeForRole(item.role, "user");
+  return scopeForRole(item.role, baseScope);
+}
+
+function collectInputItems(entries, items, defaultScope, includeUnknown) {
+  const baseScope = defaultScope || "user";
   for (const item of items) {
     if (typeof item === "string") {
-      pushText(texts, item);
+      pushText(entries, item, baseScope);
       continue;
     }
     if (!isObject(item)) continue;
-    pushText(texts, item.name);
-    if (item.content !== undefined) collectContent(texts, item.content);
-    else if (INTERACTIONS_CALL_TYPES.includes(item.type)) pushJSON(texts, item.arguments);
-    else if (INTERACTIONS_RESULT_TYPES.includes(item.type)) collectInteractionsResult(texts, item.result);
-    else if (item.type === "thought") {
-      collectContent(texts, item.summary);
-      pushText(texts, item.thought);
-    } else if (item.type === "custom_tool_call") pushJSON(texts, item.input);
-    else if (OUTPUT_ITEM_TYPES.includes(item.type)) collectContent(texts, item.output);
-    else if (TEXT_PART_TYPES.includes(item.type)) pushText(texts, item.text);
+    // Gemini Interactions turn wrapper with nested steps: inherit role into children.
+    if (Array.isArray(item.steps)) {
+      const groupScope = scopeForRole(item.role, baseScope);
+      collectInputItems(entries, item.steps, groupScope, includeUnknown);
+      continue;
+    }
+    const isToolItem = isToolItemType(item.type);
+    const itemScope = scopeForInputItem(item, baseScope);
+    pushText(entries, item.name, itemScope);
+    if (item.content !== undefined) {
+      collectContent(entries, item.content, itemScope, isToolItem);
+    } else if (item.parts !== undefined) {
+      collectContent(entries, item.parts, itemScope, isToolItem);
+    } else if (INTERACTIONS_CALL_TYPES.includes(item.type)) {
+      pushJSON(entries, item.arguments, "tools");
+    } else if (INTERACTIONS_RESULT_TYPES.includes(item.type)) {
+      collectInteractionsResult(entries, item.result);
+    } else if (item.type === "thought" || item.type === "reasoning") {
+      collectContent(entries, item.summary, "assistant", false);
+      pushText(entries, item.thought, "assistant");
+      if (includeUnknown && item.encrypted_content !== undefined) {
+        pushJSON(entries, item.encrypted_content, "assistant");
+      }
+    } else if (item.type === "custom_tool_call") {
+      pushJSON(entries, item.input, "tools");
+    } else if (OUTPUT_ITEM_TYPES.includes(item.type)) {
+      collectContent(entries, item.output, "tools", true);
+    } else if (TEXT_PART_TYPES.includes(item.type)) {
+      pushText(entries, item.text, itemScope);
+    } else if (includeUnknown) {
+      // Preserve full coverage of opaque compaction items for all-scoped rules/keywords
+      // without tagging non-user items as user.
+      const fallbackScope = item.role ? scopeForRole(item.role, "tools") : "tools";
+      pushJSON(entries, item, fallbackScope);
+    }
   }
 }
 
 // Task text fields beside prompt: negative prompts, and song lyrics and
 // descriptions.
 const TASK_TEXT_KEYS = ["negative_prompt", "negativePrompt", "lyrics", "gpt_description_prompt"];
-// Members of a Responses request that hold text as JSON.
-const RESPONSES_JSON_KEYS = ["metadata", "text", "tool_choice"];
+// Members of a Responses request that hold non-tool user-level JSON (structured
+// output schema & metadata); tool_choice stays scoped to tools.
+const RESPONSES_USER_JSON_KEYS = ["metadata", "text"];
 // Formats whose whole body is text to check: Codex web search, and DeepSeek
 // search and fetch.
 const WHOLE_BODY_FORMATS = ["openai_alpha_search", "deepseek_tools"];
 
-// The text of a request in any format: chat messages with their names and
-// tool calls, Claude system, Responses instructions and input items, Gemini
-// contents and system instruction, tool declarations, the prompt of image
-// and completion requests, embedding inputs and rerank queries and
-// documents. A Responses compaction is checked as the JSON of its
-// instructions and input. Task submissions add their prompts: at the top
-// level, under input or parameters, in instances and in content parts.
-function collectTexts(body, format) {
-  const texts = [];
-  if (!isObject(body)) return texts;
+// The text of a request in any format, tagged with its semantic scope
+// ("system", "user", "assistant", or "tools").
+function collectScopedTexts(body, format) {
+  const entries = [];
+  if (!isObject(body)) return entries;
   if (WHOLE_BODY_FORMATS.includes(format)) {
-    pushJSON(texts, body);
-    return texts;
+    pushJSON(entries, body, "user");
+    return entries;
   }
   if (format === "openai_responses_compaction") {
-    pushJSON(texts, body.instructions);
-    pushJSON(texts, body.input);
-    return texts;
+    if (Array.isArray(body.instructions)) collectInputItems(entries, body.instructions, "system", true);
+    else pushJSON(entries, body.instructions, "system");
+    if (typeof body.input === "string") pushText(entries, body.input, "user");
+    else if (Array.isArray(body.input)) collectInputItems(entries, body.input, "user", true);
+    else if (isObject(body.input)) collectInputItems(entries, [body.input], "user", true);
+    return entries;
   }
   if (Array.isArray(body.messages)) {
     for (const message of body.messages) {
       if (!isObject(message)) continue;
-      collectContent(texts, message.content);
-      pushText(texts, message.name);
+      const msgScope = scopeForRole(message.role, "user");
+      collectContent(entries, message.content, msgScope, msgScope === "tools");
+      pushText(entries, message.refusal, msgScope);
+      pushText(entries, message.name, msgScope);
       // Tools a message declares count as top-level tools do.
-      pushJSON(texts, message.tools);
+      collectTools(entries, message.tools);
       if (!Array.isArray(message.tool_calls)) continue;
       for (const call of message.tool_calls) {
         if (!isObject(call)) continue;
         if (call.custom !== undefined) {
-          pushJSON(texts, call.custom);
+          pushJSON(entries, call.custom, "tools");
         } else if (isObject(call.function)) {
-          pushText(texts, call.function.name);
-          pushJSON(texts, call.function.arguments);
+          pushText(entries, call.function.name, "tools");
+          pushJSON(entries, call.function.arguments, "tools");
         }
       }
     }
   }
-  collectContent(texts, body.system);
-  if (Array.isArray(body.instructions)) collectInputItems(texts, body.instructions);
-  else pushText(texts, body.instructions);
-  if (isObject(body.prompt)) pushJSON(texts, body.prompt);
-  else collectContent(texts, body.prompt);
-  if (typeof body.input === "string") pushText(texts, body.input);
-  else if (Array.isArray(body.input)) collectInputItems(texts, body.input);
+  collectContent(entries, body.system, "system", false);
+  if (Array.isArray(body.instructions)) collectInputItems(entries, body.instructions, "system", false);
+  else pushText(entries, body.instructions, "system");
+  if (isObject(body.prompt)) pushJSON(entries, body.prompt, "user");
+  else collectContent(entries, body.prompt, "user", false);
+  if (typeof body.input === "string") pushText(entries, body.input, "user");
+  else if (Array.isArray(body.input)) collectInputItems(entries, body.input, "user", false);
   if (Array.isArray(body.contents)) {
     for (const content of body.contents) {
-      if (isObject(content)) collectContent(texts, content.parts);
-    }
-  }
-  for (const instruction of [body.systemInstruction, body.system_instruction]) {
-    if (typeof instruction === "string") pushText(texts, instruction);
-    else if (isObject(instruction)) collectContent(texts, instruction.parts);
-  }
-  // Tool names, descriptions and parameter schemas, in every format.
-  pushJSON(texts, body.tools);
-  if (format === "openai_responses") {
-    for (const key of RESPONSES_JSON_KEYS) pushJSON(texts, body[key]);
-  }
-  // Gemini embedding requests: one content, or a batch of requests.
-  if (isObject(body.content)) collectContent(texts, body.content.parts);
-  if (Array.isArray(body.requests)) {
-    for (const request of body.requests) {
-      if (isObject(request) && isObject(request.content)) collectContent(texts, request.content.parts);
-    }
-  }
-  pushText(texts, body.query);
-  if (Array.isArray(body.documents)) {
-    for (const document of body.documents) pushJSON(texts, document);
-  }
-  for (const key of TASK_TEXT_KEYS) collectContent(texts, body[key]);
-  if (isObject(body.input)) {
-    collectInputItems(texts, [body.input]);
-    collectContent(texts, body.input.prompt);
-    pushText(texts, body.input.negative_prompt);
-    if (Array.isArray(body.input.messages)) {
-      for (const message of body.input.messages) {
-        if (isObject(message)) collectContent(texts, message.content);
+      if (isObject(content)) {
+        const cScope = scopeForRole(content.role, "user");
+        collectContent(entries, content.parts, cScope, cScope === "tools");
       }
     }
   }
-  if (isObject(body.parameters)) pushText(texts, body.parameters.negative_prompt);
-  if (Array.isArray(body.instances)) {
-    for (const instance of body.instances) {
-      if (isObject(instance)) pushText(texts, instance.prompt);
+  for (const instruction of [body.systemInstruction, body.system_instruction]) {
+    if (typeof instruction === "string") pushText(entries, instruction, "system");
+    else if (isObject(instruction)) collectContent(entries, instruction.parts, "system", false);
+  }
+  // Tool names, descriptions and parameter schemas, in every format.
+  collectTools(entries, body.tools);
+  if (format === "openai_responses") {
+    for (const key of RESPONSES_USER_JSON_KEYS) pushJSON(entries, body[key], "user");
+    pushJSON(entries, body.tool_choice, "tools");
+  }
+  // Gemini embedding requests: one content, or a batch of requests.
+  if (isObject(body.content)) collectContent(entries, body.content.parts, "user", false);
+  if (Array.isArray(body.requests)) {
+    for (const request of body.requests) {
+      if (isObject(request) && isObject(request.content)) collectContent(entries, request.content.parts, "user", false);
     }
   }
-  if (Array.isArray(body.content)) collectContent(texts, body.content);
-  return texts;
+  pushText(entries, body.query, "user");
+  if (Array.isArray(body.documents)) {
+    for (const document of body.documents) pushJSON(entries, document, "user");
+  }
+  for (const key of TASK_TEXT_KEYS) collectContent(entries, body[key], "user", false);
+  if (isObject(body.input)) {
+    collectInputItems(entries, [body.input], "user", false);
+    collectContent(entries, body.input.prompt, "user", false);
+    pushText(entries, body.input.negative_prompt, "user");
+    if (Array.isArray(body.input.messages)) {
+      for (const message of body.input.messages) {
+        if (isObject(message)) {
+          const mScope = scopeForRole(message.role, "user");
+          collectContent(entries, message.content, mScope, mScope === "tools");
+        }
+      }
+    }
+  }
+  if (isObject(body.parameters)) pushText(entries, body.parameters.negative_prompt, "user");
+  if (Array.isArray(body.instances)) {
+    for (const instance of body.instances) {
+      if (isObject(instance)) pushText(entries, instance.prompt, "user");
+    }
+  }
+  if (Array.isArray(body.content)) collectContent(entries, body.content, "user", false);
+  return entries;
+}
+
+// resolveAttachmentScope inspects the JSON Pointer path provided by the host
+// (relay/requestplugin/attachments.go) against req.body so attachments inside
+// tool outputs or assistant history are not misclassified as user input.
+function resolveAttachmentScope(body, pointer) {
+  if (!pointer || typeof pointer !== "string" || !pointer.startsWith("/") || !isObject(body)) {
+    return "user";
+  }
+  const segments = pointer
+    .slice(1)
+    .split("/")
+    .map((seg) => seg.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur = body;
+  let scope = "user";
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (i === 0) {
+      if (seg === "system" || seg === "instructions" || seg === "systemInstruction" || seg === "system_instruction") {
+        scope = "system";
+      } else if (seg === "tools") {
+        return "tools";
+      }
+    }
+    if (
+      seg === "tool_calls" ||
+      seg === "tools" ||
+      seg === "functionCall" ||
+      seg === "function_call" ||
+      seg === "functionResponse" ||
+      seg === "function_response"
+    ) {
+      return "tools";
+    }
+    if (Array.isArray(cur)) {
+      const idx = parseInt(seg, 10);
+      cur = idx >= 0 && idx < cur.length ? cur[idx] : undefined;
+    } else if (isObject(cur)) {
+      cur = cur[seg];
+    } else {
+      break;
+    }
+    if (!isObject(cur)) continue;
+    if (cur.type === "tool_result" || cur.type === "tool_use" || isToolItemType(cur.type)) {
+      return "tools";
+    }
+    if (cur.type === "model_output" || cur.type === "thought" || cur.type === "reasoning") {
+      scope = "assistant";
+    } else if (typeof cur.role === "string") {
+      scope = scopeForRole(cur.role, scope);
+    }
+  }
+  return scope;
+}
+
+function normalizeScopes(scope, defaultAll) {
+  if (!scope || scope === "all") {
+    return defaultAll || scope === "all" ? null : ["system", "user"];
+  }
+  if (scope === "system_user") return ["system", "user"];
+  if (scope === "no_tools") return ["system", "user", "assistant"];
+  if (Array.isArray(scope)) {
+    if (scope.length === 0 || scope.includes("all")) return null;
+    return scope;
+  }
+  return [scope];
+}
+
+function scopeMatches(ruleScopes, entryScope) {
+  if (!ruleScopes) return true;
+  return ruleScopes.includes(entryScope);
 }
 
 // Go-style patterns often start with (?i); JavaScript takes it as a flag.
-function compileRule(rule, id) {
-  const caseSensitive = rule.caseSensitive === true;
-  if (rule.type !== "regex") {
+function compileMatcher(pattern, type, caseSensitive, label) {
+  if (type !== "regex") {
     return {
-      id: id,
-      keyword: caseSensitive ? rule.pattern : rule.pattern.toLowerCase(),
+      keyword: caseSensitive ? pattern : pattern.toLowerCase(),
       caseSensitive: caseSensitive,
     };
   }
-  let source = rule.pattern;
+  let source = pattern;
   let insensitive = !caseSensitive;
   if (source.startsWith("(?i)")) {
     source = source.slice(4);
     insensitive = true;
   }
   try {
-    return { id: id, regex: new RegExp(source, insensitive ? "i" : "") };
+    return { regex: new RegExp(source, insensitive ? "i" : "") };
   } catch (error) {
-    throw new Error('Rule "' + id + '" has an invalid regular expression');
+    throw new Error(label + " has an invalid regular expression");
   }
+}
+
+function compileRule(rule, id) {
+  const matcher = compileMatcher(rule.pattern, rule.type, rule.caseSensitive === true, 'Rule "' + id + '"');
+  matcher.id = id;
+  matcher.scopes = normalizeScopes(rule.scope, true);
+  return matcher;
 }
 
 // A rule without an id is named by its position in the list: rule-1, rule-2.
@@ -381,9 +913,116 @@ function compileRules(config) {
   return compiled;
 }
 
-function matches(rule, text, lowered) {
-  if (rule.regex) return rule.regex.test(text);
-  return (rule.caseSensitive ? text : lowered).includes(rule.keyword);
+function compileSignalGroup(rawPatterns, minHits, gType, gCase, label) {
+  if (typeof rawPatterns !== "string" || rawPatterns.trim() === "") return null;
+  const lines = rawPatterns.split(/\r?\n/);
+  const matchers = [];
+  for (let p = 0; p < lines.length; p++) {
+    const pat = lines[p].trim();
+    if (pat === "") continue;
+    matchers.push(compileMatcher(pat, gType, gCase, label));
+  }
+  if (matchers.length === 0) return null;
+  return {
+    minHits: typeof minHits === "number" && minHits >= 1 ? minHits : 1,
+    matchers: matchers,
+  };
+}
+
+function compileComboRules(config) {
+  const combos = config.comboRules || [];
+  const compiled = [];
+  for (let i = 0; i < combos.length; i++) {
+    const combo = combos[i];
+    if (!isObject(combo)) continue;
+    const id = combo.id || "combo-" + (i + 1);
+    const gType = combo.type === "keyword" ? "keyword" : "regex";
+    const gCase = combo.caseSensitive === true;
+    const groups = [];
+    const specs = [
+      [combo.signalA, combo.minHitsA, "A"],
+      [combo.signalB, combo.minHitsB, "B"],
+      [combo.signalC, combo.minHitsC, "C"],
+    ];
+    for (let s = 0; s < specs.length; s++) {
+      const grp = compileSignalGroup(specs[s][0], specs[s][1], gType, gCase, 'Combo rule "' + id + '" group ' + specs[s][2]);
+      if (grp) groups.push(grp);
+    }
+    if (groups.length > 0) {
+      compiled.push({
+        id: id,
+        scopes: normalizeScopes(combo.scope, false),
+        groups: groups,
+      });
+    }
+  }
+  return compiled;
+}
+
+function needsLoweredVariants(rules, comboRules) {
+  for (let i = 0; i < rules.length; i++) {
+    if (!rules[i].regex && !rules[i].caseSensitive) return true;
+  }
+  for (let i = 0; i < comboRules.length; i++) {
+    const groups = comboRules[i].groups;
+    for (let g = 0; g < groups.length; g++) {
+      const matchers = groups[g].matchers;
+      for (let m = 0; m < matchers.length; m++) {
+        if (!matchers[m].regex && !matchers[m].caseSensitive) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function matcherMatchesVariant(matcher, text, lowered) {
+  if (matcher.regex) return matcher.regex.test(text);
+  return (matcher.caseSensitive ? text : lowered).includes(matcher.keyword);
+}
+
+function matcherMatchesPrepared(matcher, preparedEntry) {
+  const variants = preparedEntry.variants;
+  const lowered = preparedEntry.lowered;
+  for (let i = 0; i < variants.length; i++) {
+    if (matcherMatchesVariant(matcher, variants[i], lowered ? lowered[i] : variants[i])) return true;
+  }
+  return false;
+}
+
+function prepareEntries(entries, normalize, computeLowered) {
+  const prepared = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const shouldNormEntry = normalize && (entry.scope !== "tools" || entry.text.length <= TOOLS_NORMALIZE_MAX_CHARS);
+    const variants = buildTextVariants(entry.text, shouldNormEntry);
+    const lowered = computeLowered ? variants.map((v) => v.toLowerCase()) : null;
+    prepared.push({ scope: entry.scope, variants: variants, lowered: lowered });
+  }
+  return prepared;
+}
+
+function comboMatches(combo, prepared) {
+  for (let g = 0; g < combo.groups.length; g++) {
+    const group = combo.groups[g];
+    let groupHits = 0;
+    for (let m = 0; m < group.matchers.length; m++) {
+      const matcher = group.matchers[m];
+      let hit = false;
+      for (let i = 0; i < prepared.length; i++) {
+        if (!scopeMatches(combo.scopes, prepared[i].scope)) continue;
+        if (matcherMatchesPrepared(matcher, prepared[i])) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        groupHits++;
+        if (groupHits >= group.minHits) break;
+      }
+    }
+    if (groupHits < group.minHits) return false;
+  }
+  return true;
 }
 
 // The keyword list stays in Go: a hook reads ctx.config.keywords as
@@ -392,47 +1031,96 @@ function hasKeywords(config) {
   return isObject(config.keywords) && config.keywords.count > 0;
 }
 
-// firstMatch returns the id of the first rule that matches one of texts,
-// "keywords" when only the keyword list does, or "".
-function firstMatch(config, rules, texts) {
-  if (rules.length > 0) {
-    const lowered = texts.map((text) => text.toLowerCase());
-    for (const rule of rules) {
-      for (let i = 0; i < texts.length; i++) {
-        if (matches(rule, texts[i], lowered[i])) return rule.id;
-      }
+function shouldNormalize(config) {
+  return config.normalizeObfuscation !== false;
+}
+
+function matchSingleRules(rules, prepared) {
+  if (rules.length === 0 || prepared.length === 0) return "";
+  for (const rule of rules) {
+    for (let i = 0; i < prepared.length; i++) {
+      if (!scopeMatches(rule.scopes, prepared[i].scope)) continue;
+      if (matcherMatchesPrepared(rule, prepared[i])) return rule.id;
     }
-  }
-  // A keyword is one line, so joining the texts by line breaks finds no
-  // keyword that none of them holds.
-  if (hasKeywords(config) && texts.length > 0) {
-    const found = utils.keywords("keywords", texts.join("\n"), { caseSensitive: config.keywordsCaseSensitive === true });
-    if (found.length > 0) return "keywords";
   }
   return "";
 }
 
+function matchComboRules(comboRules, prepared) {
+  if (comboRules.length === 0 || prepared.length === 0) return "";
+  for (const combo of comboRules) {
+    if (comboMatches(combo, prepared)) return combo.id;
+  }
+  return "";
+}
+
+function matchKeywords(config, prepared, normalize) {
+  if (!hasKeywords(config) || prepared.length === 0) return "";
+  const opts = { caseSensitive: config.keywordsCaseSensitive === true };
+  const rawTexts = prepared.map((p) => p.variants[0]);
+  if (utils.keywords("keywords", rawTexts.join("\n"), opts).length > 0) return "keywords";
+  if (normalize) {
+    const extraTexts = [];
+    for (let i = 0; i < prepared.length; i++) {
+      for (let v = 1; v < prepared[i].variants.length; v++) {
+        extraTexts.push(prepared[i].variants[v]);
+      }
+    }
+    if (extraTexts.length > 0 && utils.keywords("keywords", extraTexts.join("\n"), opts).length > 0) {
+      return "keywords";
+    }
+  }
+  return "";
+}
+
+function firstMatchPrepared(config, rules, comboRules, prepared, normalize) {
+  let ruleId = matchSingleRules(rules, prepared);
+  if (ruleId === "") ruleId = matchComboRules(comboRules, prepared);
+  if (ruleId === "") ruleId = matchKeywords(config, prepared, normalize);
+  return ruleId;
+}
+
 // The text of the request's documents: text, PDF and DOCX files, as far as
 // the host reads them. Images, and files the request only names by id or
-// URL, are not read.
-function attachmentTexts() {
-  const texts = [];
+// URL, are not read. Each document inherits its semantic scope from its JSON
+// Pointer path in req.body.
+function attachmentEntries(body) {
+  const entries = [];
   for (const attachment of utils.attachments()) {
     if (!attachment.ref || attachment.kind !== "document") continue;
     const read = utils.mediaText(attachment.ref);
-    if (read && typeof read.text === "string") pushText(texts, read.text);
+    if (read && typeof read.text === "string") {
+      pushText(entries, read.text, resolveAttachmentScope(body, attachment.path));
+    }
   }
-  return texts;
+  return entries;
 }
 
-// check reads the attachments only when the text passed, and only when
-// asked: at ingress.
+// check reads the attachments only when the body text passed, and only when
+// asked: at ingress. When attachments are present, comboRules evaluate across
+// the merged body + attachment entries so signals split between prompt text
+// and attached documents are caught as one request.
 function check(ctx, req, attachments) {
   const config = ctx.config || {};
   const rules = compileRules(config);
-  if (rules.length === 0 && !hasKeywords(config)) return { action: "continue" };
-  let ruleId = firstMatch(config, rules, collectTexts(req.body, ctx.format));
-  if (ruleId === "" && attachments) ruleId = firstMatch(config, rules, attachmentTexts());
+  const comboRules = compileComboRules(config);
+  if (rules.length === 0 && comboRules.length === 0 && !hasKeywords(config)) return { action: "continue" };
+  const normalize = shouldNormalize(config);
+  const computeLowered = needsLoweredVariants(rules, comboRules);
+  const bodyPrepared = prepareEntries(collectScopedTexts(req.body, ctx.format), normalize, computeLowered);
+  let ruleId = firstMatchPrepared(config, rules, comboRules, bodyPrepared, normalize);
+  if (ruleId === "" && attachments) {
+    const attPrepared = prepareEntries(attachmentEntries(req.body), normalize, computeLowered);
+    if (attPrepared.length > 0) {
+      ruleId = matchSingleRules(rules, attPrepared);
+      if (ruleId === "" && comboRules.length > 0) {
+        ruleId = matchComboRules(comboRules, bodyPrepared.concat(attPrepared));
+      }
+      if (ruleId === "") {
+        ruleId = matchKeywords(config, attPrepared, normalize);
+      }
+    }
+  }
   if (ruleId === "") return { action: "continue" };
   const result = { action: "reject", code: "request_filtered", ruleId: ruleId };
   if (config.message) result.message = config.message;
@@ -443,6 +1131,7 @@ function check(ctx, req, attachments) {
 // there instead of failing every request.
 export function validateConfig(config) {
   compileRules(config || {});
+  compileComboRules(config || {});
 }
 
 export function ingress(ctx, req) {
@@ -461,9 +1150,10 @@ const REGEX_HOLD = 256;
 
 // A stream holds back enough text for the longest keyword to be found when
 // it is split across two chunks.
-function replyHold(config, rules) {
+function replyHold(config, rules, comboRules) {
   let hold = hasKeywords(config) ? config.keywords.longest - 1 : 0;
   for (const rule of rules) hold = Math.max(hold, rule.regex ? REGEX_HOLD : rule.keyword.length - 1);
+  if (comboRules.length > 0) hold = Math.max(hold, REGEX_HOLD);
   return hold;
 }
 
@@ -473,14 +1163,18 @@ export function reply(ctx, res) {
   const config = ctx.config || {};
   if (config.replies !== true) return { action: "pass" };
   const rules = compileRules(config);
-  if (rules.length === 0 && !hasKeywords(config)) return { action: "pass" };
+  const comboRules = compileComboRules(config);
+  if (rules.length === 0 && comboRules.length === 0 && !hasKeywords(config)) return { action: "pass" };
+  const normalize = shouldNormalize(config);
+  const computeLowered = needsLoweredVariants(rules, comboRules);
   for (const output of res.outputs) {
     if (output.text === "") continue;
-    const ruleId = firstMatch(config, rules, [output.text]);
+    const prepared = prepareEntries([{ text: output.text, scope: "assistant" }], normalize, computeLowered);
+    const ruleId = firstMatchPrepared(config, rules, comboRules, prepared, normalize);
     if (ruleId === "") continue;
     const result = { action: "stop", code: "request_filtered", findings: [{ rule: ruleId, count: 1 }] };
     if (config.message) result.message = config.message;
     return result;
   }
-  return { action: "continue", hold: res.stream ? replyHold(config, rules) : 0 };
+  return { action: "continue", hold: res.stream ? replyHold(config, rules, comboRules) : 0 };
 }
