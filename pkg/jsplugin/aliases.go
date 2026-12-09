@@ -78,6 +78,7 @@ type (
 	TransformInstance      = pluginkit.TransformInstance
 	TransformMedia         = pluginkit.TransformMedia
 	TransformRequest       = pluginkit.TransformRequest
+	TransformResponse      = pluginkit.TransformResponse
 	TransformResult        = pluginkit.TransformResult
 	TransformScope         = pluginkit.TransformScope
 	TransformSummary       = pluginkit.TransformSummary

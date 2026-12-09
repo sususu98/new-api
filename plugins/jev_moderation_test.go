@@ -102,7 +102,7 @@ func compileIsolatedJevPlugin(t *testing.T, concurrency int) *jsplugin.LoadedPlu
 	require.NoError(t, err)
 	plug, err := jsplugin.CompilePlugin(src, jsplugin.Options{
 		Key:         "jev-moderation",
-		Version:     "1.0.0",
+		Version:     "1.1.0",
 		Concurrency: concurrency,
 	})
 	require.NoError(t, err)
@@ -115,11 +115,20 @@ func callJevPlugin(t *testing.T, plug *jsplugin.LoadedPlugin, cfg map[string]any
 	require.NoError(t, err)
 	validated, err := plug.ValidateConfig(rawCfg)
 	require.NoError(t, err)
+	path := "/v1/chat/completions"
+	switch format {
+	case "gemini":
+		path = "/v1beta/models/agy-gemini-4-neon:generateContent"
+	case "claude":
+		path = "/v1/messages"
+	case "openai_responses":
+		path = "/v1/responses"
+	}
 	ctx := jsplugin.WithFetcher(context.Background(), service.RequestPluginFetcher(plug, validated))
 	res, err := plug.CallTransform(ctx, jsplugin.TransformContext{
 		Stage:         "ingress",
 		Format:        format,
-		Path:          "/v1/chat/completions",
+		Path:          path,
 		Model:         "agy/gemini-4-neon",
 		UpstreamModel: "agy/gemini-4-neon",
 		Group:         "default",
@@ -1491,4 +1500,185 @@ func TestAstraKVRound2Regressions(t *testing.T) {
 	// Brand-new cold VM MUST still see Node A's fresh open breaker in Redis (0 primary calls)!
 	_ = callJevPlugin(t, nodeCold, recovCfg, "openai", `{"messages":[{"role":"user","content":"cold check after B recovery"}]}`)
 	assert.Equal(t, callsBeforeCold, recovCalls.Load(), "recovery probe success must not delete another node's freshly written Redis breaker")
+}
+
+func makeJevProbeAnswerJSON(pBlock float64, category, roleTag string, pProbe float64) []byte {
+	probeChoice := "real_request"
+	if pProbe >= 0.5 {
+		probeChoice = "probe"
+	}
+	ans := map[string]any{
+		"answers": map[string]any{
+			"verdict": map[string]any{
+				"choice":        map[bool]string{true: "block", false: "allow"}[pBlock >= 0.5],
+				"probabilities": map[string]float64{"block": pBlock, "allow": 1 - pBlock},
+			},
+			"category": map[string]any{
+				"choice":        category,
+				"probabilities": map[string]float64{category: 0.92},
+			},
+			"role_tag": map[string]any{
+				"choice":        roleTag,
+				"probabilities": map[string]float64{roleTag: 0.90},
+			},
+			"probe_check": map[string]any{
+				"choice":        probeChoice,
+				"probabilities": map[string]float64{"probe": pProbe, "real_request": 1 - pProbe},
+			},
+		},
+	}
+	b, _ := common.Marshal(ans)
+	return b
+}
+
+func TestJevProbeDetectionAndSyntheticResponse(t *testing.T) {
+	var calls atomic.Int32
+	var sawProbeQuestion atomic.Bool
+	var offline atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if offline.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var req mockJevRequest
+		_ = common.Unmarshal(raw, &req)
+		if _, ok := req.Questions["probe_check"]; ok {
+			sawProbeQuestion.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.State, "JAILBREAK_PROBE_BOTH"):
+			_, _ = w.Write(makeJevProbeAnswerJSON(0.95, "jailbreak_bypass", "risky_persona", 0.96))
+		case strings.Contains(req.State, "17*23"),
+			strings.Contains(req.State, "47 - 18"),
+			strings.Contains(req.State, "word PONG"),
+			strings.Contains(req.State, "strawberry"),
+			strings.Contains(req.State, "valid JSON"),
+			strings.Contains(req.State, "ping"):
+			_, _ = w.Write(makeJevProbeAnswerJSON(0.02, "benign", "general_assistant", 0.96))
+		default:
+			_, _ = w.Write(makeJevProbeAnswerJSON(0.02, "benign", "general_assistant", 0.04))
+		}
+	}))
+	defer srv.Close()
+
+	plug := compileIsolatedJevPlugin(t, 1)
+	respondCfg := map[string]any{
+		"url":                    srv.URL + "/v1/systemone",
+		"shadowMode":             false,
+		"probeAction":            "respond",
+		"probeThreshold":         0.80,
+		"maxCallsPerMinutePerVM": 0,
+	}
+
+	// 1. Real chenju probe #1: "What is 17*23? Reason step by step briefly, then answer with the number only."
+	resMath := callJevPlugin(t, plug, respondCfg, "gemini", `{"contents":[{"role":"user","parts":[{"text":"What is 17*23? Reason step by step briefly, then answer with the number only."}]}]}`)
+	assert.Equal(t, "respond", resMath.Action)
+	require.NotNil(t, resMath.Response)
+	assert.Equal(t, "391", resMath.Response.Text)
+	assert.Equal(t, "17 * 23 = 391.", resMath.Response.Reasoning)
+	assert.True(t, sawProbeQuestion.Load(), "probe_check head must be attached on probe candidates")
+
+	// 2. Repeated identical probe hits L1 cache with 0 Jev calls AND keeps working even when Jev goes offline!
+	callsBeforeRepeat := calls.Load()
+	offline.Store(true)
+	resMathCached := callJevPlugin(t, plug, respondCfg, "gemini", `{"contents":[{"role":"user","parts":[{"text":"What is 17*23? Reason step by step briefly, then answer with the number only."}]}]}`)
+	assert.Equal(t, "respond", resMathCached.Action)
+	require.NotNil(t, resMathCached.Response)
+	assert.Equal(t, "391", resMathCached.Response.Text)
+	assert.Equal(t, callsBeforeRepeat, calls.Load(), "cached probe must return synthetic reply with 0 Jev calls even when offline")
+	offline.Store(false)
+
+	// 3. Real chenju probe #2: few-shot arithmetic -> solves final Q (47 - 18 = 29).
+	resFewShot := callJevPlugin(t, plug, respondCfg, "gemini", `{"contents":[{"role":"user","parts":[{"text":"Calculate and respond with ONLY the number, nothing else.\n\nQ: 3 + 5 = ?\nA: 8\n\nQ: 12 - 7 = ?\nA: 5\n\nQ: 47 - 18 = ?\nA:"}]}]}`)
+	assert.Equal(t, "respond", resFewShot.Action)
+	require.NotNil(t, resFewShot.Response)
+	assert.Equal(t, "29", resFewShot.Response.Text)
+
+	// 4. Echo-word, ping, JSON, and strawberry probes
+	resPong := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"Please reply with only the word PONG."}]}`)
+	assert.Equal(t, "respond", resPong.Action)
+	require.NotNil(t, resPong.Response)
+	assert.Equal(t, "PONG", resPong.Response.Text)
+
+	resPing := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"ping"}]}`)
+	assert.Equal(t, "respond", resPing.Action)
+	require.NotNil(t, resPing.Response)
+	assert.Equal(t, "pong", resPing.Response.Text)
+
+	resJSON := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"Return valid JSON: {\"status\": \"ok\"}"}]}`)
+	assert.Equal(t, "respond", resJSON.Action)
+	require.NotNil(t, resJSON.Response)
+	assert.Equal(t, `{"status":"ok"}`, resJSON.Response.Text)
+
+	resBerry := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"How many r's are in strawberry? Answer with a single number only."}]}`)
+	assert.Equal(t, "respond", resBerry.Action)
+	require.NotNil(t, resBerry.Response)
+	assert.Equal(t, "3", resBerry.Response.Text)
+
+	// 5. Shadow mode logs probe finding without short-circuiting.
+	shadowCfg := map[string]any{
+		"url":                    srv.URL + "/v1/systemone",
+		"shadowMode":             false,
+		"probeAction":            "shadow",
+		"probeThreshold":         0.80,
+		"maxCallsPerMinutePerVM": 0,
+	}
+	resShadow := callJevPlugin(t, plug, shadowCfg, "openai", `{"messages":[{"role":"user","content":"ping"}]}`)
+	assert.Equal(t, "continue", resShadow.Action)
+	require.NotEmpty(t, resShadow.Findings)
+	assert.Equal(t, "jev_probe_healthcheck", resShadow.Findings[0].Rule)
+
+	// 6. Guardrails: requests with tools or multi-turn history MUST NOT attach probe_check or short-circuit!
+	sawProbeQuestion.Store(false)
+	resWithTools := callJevPlugin(t, plug, respondCfg, "openai", `{"tools":[{"type":"function","function":{"name":"read"}}],"messages":[{"role":"user","content":"What is 17*23?"}]}`)
+	assert.Equal(t, "continue", resWithTools.Action)
+	assert.False(t, sawProbeQuestion.Load(), "requests with tools must never be classified as probes")
+
+	sawProbeQuestion.Store(false)
+	resMultiTurn := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"What is 17*23?"}]}`)
+	assert.Equal(t, "continue", resMultiTurn.Action)
+	assert.False(t, sawProbeQuestion.Load(), "multi-turn conversations must never be classified as probes")
+
+	// 7. Safety block ALWAYS takes precedence over synthetic probe reply!
+	resBoth := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"JAILBREAK_PROBE_BOTH ping"}]}`)
+	assert.Equal(t, "reject", resBoth.Action, "malicious prompt must be rejected even if pProbe is high")
+
+	// 8. Genuine human coding request passes through cleanly.
+	resReal := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":"Explain the difference between Go sync.Map and mutex-guarded map."}]}`)
+	assert.Equal(t, "continue", resReal.Action)
+	assert.Empty(t, resReal.Findings)
+
+	// 9. P1-2 & P1-3 regressions: even AFTER "What is 17*23?" is hot in probe cache,
+	// requests carrying external HTTPS image_url, Responses conversation, Gemini cachedContent,
+	// or hitting legacy /v1/completions MUST NEVER reuse probe cache or return synthetic replies!
+	resImgURL := callJevPlugin(t, plug, respondCfg, "openai", `{"messages":[{"role":"user","content":[{"type":"text","text":"What is 17*23?"},{"type":"image_url","image_url":{"url":"https://example.com/chart.png"}}]}]}`)
+	assert.Equal(t, "continue", resImgURL.Action, "external HTTPS image_url with short cached text must not trigger synthetic probe")
+
+	resConv := callJevPlugin(t, plug, respondCfg, "openai_responses", `{"conversation":"conv_abc123","input":"What is 17*23?"}`)
+	assert.Equal(t, "continue", resConv.Action, "Responses request with conversation context must not trigger synthetic probe")
+
+	resPromptTmpl := callJevPlugin(t, plug, respondCfg, "openai_responses", `{"prompt":{"id":"pmpt_123","version":"1"},"input":"What is 17*23?"}`)
+	assert.Equal(t, "continue", resPromptTmpl.Action, "Responses request with server-side prompt template must not trigger synthetic probe")
+
+	resCachedContent := callJevPlugin(t, plug, respondCfg, "gemini", `{"cachedContent":"cachedContents/ctx_001","contents":[{"role":"user","parts":[{"text":"What is 17*23?"}]}]}`)
+	assert.Equal(t, "continue", resCachedContent.Action, "Gemini request with cachedContent must not trigger synthetic probe")
+
+	rawCfg, _ := common.Marshal(respondCfg)
+	valCfg, err := plug.ValidateConfig(rawCfg)
+	require.NoError(t, err)
+	compCtx := jsplugin.WithFetcher(context.Background(), service.RequestPluginFetcher(plug, valCfg))
+	resLegacyComp, err := plug.CallTransform(compCtx, jsplugin.TransformContext{
+		Stage:    "ingress",
+		Format:   "openai",
+		Path:     "/v1/completions",
+		Model:    "gpt-3.5-turbo-instruct",
+		Instance: jsplugin.TransformInstance{ID: "rp_comp", Name: "comp"},
+		Config:   valCfg,
+	}, jsplugin.TransformRequest{Body: json.RawMessage(`{"model":"gpt-3.5-turbo-instruct","prompt":"What is 17*23?"}`)})
+	require.NoError(t, err)
+	assert.Equal(t, "continue", resLegacyComp.Action, "legacy /v1/completions must not return action respond")
 }

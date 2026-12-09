@@ -144,6 +144,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		ingress.SetRequestPluginIngress(ingressSteps, ingressRecord)
 		service.RecordRelayErrorLog(c, 0, newAPIError, ingress)
 		return
+	} else if requestplugin.WriteSyntheticResponse(c, relayFormat) {
+		return
 	}
 
 	request, err := helper.GetAndValidateRequest(c, relayFormat)

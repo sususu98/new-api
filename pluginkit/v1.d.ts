@@ -284,10 +284,13 @@ export type TransformEffect =
   | {type: "media.reencode"; media: number; format: "webp"; maxSide?: number};
 /** What matched, by rule and count, never the matched text. rule, category and path are at most 256 characters. */
 export interface TransformFinding {rule: string; category?: string; path?: string; count: number}
-/** At most 64 findings. code matches ^[a-z0-9_.-]{1,64}$; message and ruleId are at most 256 characters. notice is shown to the user in the log as it is: at most 8 locales of at most 200 characters. */
+/** Synthetic short-circuit reply an ingress hook may return without calling any upstream channel. text is required (1..16384 chars), reasoning is optional (<= 16384 chars), status defaults to 200 (200..299). */
+export interface TransformResponse {text: string; reasoning?: string; status?: number}
+/** At most 64 findings. code matches ^[a-z0-9_.-]{1,64}$; message and ruleId are at most 256 characters. notice is shown to the user in the log as it is: at most 8 locales of at most 200 characters. action "respond" is allowed in ingress only. */
 export type TransformResult =
   | {action: "continue"; effects?: readonly TransformEffect[]; findings?: readonly TransformFinding[]; notice?: LocalizedText}
-  | {action: "reject"; code: string; message?: string; ruleId?: string; findings?: readonly TransformFinding[]; notice?: LocalizedText};
+  | {action: "reject"; code: string; message?: string; ruleId?: string; findings?: readonly TransformFinding[]; notice?: LocalizedText}
+  | {action: "respond"; response: TransformResponse; ruleId?: string; findings?: readonly TransformFinding[]; notice?: LocalizedText};
 /** Optional. Runs when an instance is saved, after the schema check, on the config with its defaults ({} without a configSchema), a property of format "keywords" read as a KeywordsSummary. A throw refuses the config with its message, cut to 256 characters; the return value is ignored. utils.fetch and utils.paramOverride throw here. */
 export declare function validateConfig(config: Readonly<Record<string, JSONValue>>): void;
 /** May call utils.fetch, as egress may. */

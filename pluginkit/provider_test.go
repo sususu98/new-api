@@ -968,8 +968,21 @@ export function ingress(ctx, req) {
 		"too many findings": {body: `{"result":{"action":"continue","findings":` + tooManyFindings + `}}`, reason: "findings must not exceed 64 entries"},
 		"finding count":     {body: `{"result":{"action":"continue","findings":[{"rule":"r","count":-1}]}}`, reason: "findings[0].count must be a non-negative integer"},
 		"non-array effects": {body: `{"result":{"action":"continue","effects":{}}}`, reason: "effects must be an array"},
-		"unknown action":    {body: `{"result":{"action":"allow"}}`, reason: `action must be "continue" or "reject"`},
-		"not an object":     {body: `{"result":"continue"}`, reason: "the result must be an object"},
+		"respond basic": {
+			body: `{"result":{"action":"respond","response":{"text":"391","reasoning":"17 * 23 = 391."},"ruleId":"probe-math","findings":[{"rule":"jev_probe_healthcheck","category":"probe_healthcheck","count":1}]}}`,
+			want: TransformResult{
+				Action:   "respond",
+				RuleID:   "probe-math",
+				Response: &TransformResponse{Text: "391", Reasoning: "17 * 23 = 391.", Status: 200},
+				Findings: []TransformFinding{{Rule: "jev_probe_healthcheck", Category: "probe_healthcheck", Count: 1}},
+			},
+		},
+		"respond missing response": {body: `{"result":{"action":"respond"}}`, reason: "response must be an object"},
+		"respond empty text":       {body: `{"result":{"action":"respond","response":{"text":""}}}`, reason: "response.text must be a non-empty string"},
+		"respond bad status":       {body: `{"result":{"action":"respond","response":{"text":"ok","status":400}}}`, reason: "response.status must be an integer from 200 to 299"},
+		"respond unknown member":   {body: `{"result":{"action":"respond","response":{"text":"ok","extra":1}}}`, reason: `response result has unknown member "extra"`},
+		"unknown action":           {body: `{"result":{"action":"allow"}}`, reason: `action must be "continue", "reject" or "respond"`},
+		"not an object":            {body: `{"result":"continue"}`, reason: "the result must be an object"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			result, err := plugin.CallTransform(context.Background(), TransformContext{Stage: "ingress"}, TransformRequest{Body: json.RawMessage(tc.body)})

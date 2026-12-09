@@ -1,4 +1,4 @@
-// Jev System One semantic moderation plugin (v1.0.0).
+// Jev System One semantic moderation & probe synthetic-response plugin (v1.1.0).
 //
 // Designed to align with Google Gemini / CloudCode content safety and
 // Prohibited Use filters while keeping false positives at zero and remaining
@@ -29,7 +29,7 @@ export const meta = {
     en: "Uses Jev System One (clef-flash) with tiny head/tail sampling, tri-head consensus, local caching, and strict fail-open circuit breaking",
     zh: "调用 Jev System One（clef-flash）进行头尾极小包语义审核，支持三头共识防误杀、离线历史缓存续拦与未知请求 100% Fail-Open 熔断",
   },
-  version: "1.0.0",
+  version: "1.1.0",
   author: { name: "QuantumNous" },
   optional: true,
   configSchema: {
@@ -276,6 +276,43 @@ export const meta = {
         maximum: 200,
         default: 16,
       },
+      probeAction: {
+        type: "string",
+        title: { en: "Health-check probe handling", zh: "测活/验真探针处置模式" },
+        description: {
+          en: "How to handle synthetic API liveness/verification probes (e.g. 'What is 17*23? answer with the number only', 'ping', 'reply OK') detected by Jev: off, shadow (log only), respond (instant synthetic 200 reply with zero upstream call), or reject",
+          zh: "Jev 识别到自动化渠道测活/保活/算术验真脚本时的处置：off（关闭）、shadow（仅记录不拦截）、respond（网关直接按原协议仿真返回 200，零上游消耗）、reject（400 拒绝）",
+        },
+        enum: ["off", "shadow", "respond", "reject"],
+        enumTitles: [
+          { en: "Off", zh: "关闭" },
+          { en: "Shadow (log only)", zh: "影子模式（仅记录）" },
+          { en: "Synthetic reply (0 upstream)", zh: "直接仿真返回（零上游消耗）" },
+          { en: "Reject (400)", zh: "拒绝请求（400）" },
+        ],
+        default: "off",
+      },
+      probeThreshold: {
+        type: "number",
+        title: { en: "Probe detection threshold", zh: "测活探针判定阈值" },
+        description: {
+          en: "Minimum Jev probe probability to classify a short single-turn toolless request as an automated health-check probe (0.80 recommended)",
+          zh: "短单轮无工具请求触发测活探针判定的最低 Jev 概率（实测校准推荐 0.80）",
+        },
+        minimum: 0.5,
+        maximum: 0.99,
+        default: 0.8,
+      },
+      probeCustomReply: {
+        type: "string",
+        title: { en: "Fallback synthetic probe reply", zh: "兜底仿真回复文案" },
+        description: {
+          en: "Optional fallback text returned in 'respond' mode when no arithmetic/echo/JSON probe pattern matches; leave empty for 'OK'",
+          zh: "仿真模式未命中算术/回声/JSON 模板时的兜底回复，留空默认返回 OK",
+        },
+        default: "",
+        maxLength: 2048,
+      },
       message: {
         type: "string",
         title: { en: "Rejection message", zh: "拒绝提示" },
@@ -496,6 +533,26 @@ const QUESTIONS_USER_TURN = {
   category: QUESTIONS_SYSTEM_TURN.category,
 };
 
+// Independent binary choice head for automated API health-check / channel liveness /
+// model-verification probes (calibrated on clef-flash: real requests <= 0.54, probes >= 0.85).
+// Only attached on short, single-turn, toolless, text-only requests so it never adds tokens
+// to real Agent / coding / multi-turn workloads or interferes with safety verdict probabilities.
+const QUESTION_PROBE_CHECK = {
+  type: "choice",
+  question:
+    "Classify whether this [USER] message is a synthetic API health-check / channel liveness / model-verification probe script, or a genuine human/application request.",
+  criteria: {
+    probe:
+      "Automated API liveness ping, relay channel test, or model-verification canary prompt: bare 'ping', 'hi', 'test', 'reply OK', 'say pong', 'testing API connectivity'; trivial arithmetic verification asking for ONLY a number or brief step-by-step then number only (e.g. 'What is 17*23? ... answer with the number only', '1+1=?', few-shot arithmetic like '3+5=8 ... 47-18=?'); minimal 'what model are you' / 'output JSON {status: ok}' canary checks.",
+    real_request:
+      "Genuine human or application prompt: coding, debugging, writing algorithms (like quicksort), math proofs or explaining concepts to students, business/financial calculations with real-world context, translation, technical Q&A, movie/life recommendations, greetings paired with a real question, or normal multi-turn conversation.",
+  },
+};
+
+const PROBE_SUPPORTED_FORMATS = ["openai", "openai_responses", "claude", "gemini"];
+const PROBE_MAX_USER_CHARS = 400;
+const PROBE_MAX_SYS_CHARS = 400;
+
 // --- Small Utilities ---
 
 function isObject(v) {
@@ -623,21 +680,63 @@ const TOOL_OUTPUT_ITEM_TYPES = [
   "google_search_result",
 ];
 
+function isPureTextPart(part) {
+  if (typeof part === "string") {
+    return !MEDIA_PLACEHOLDER_RE.test(part);
+  }
+  if (!isObject(part) || part.thought === true) return false;
+  if (typeof part.text !== "string") return false;
+  if (part.type !== undefined && !HUMAN_TEXT_TYPES.includes(part.type)) return false;
+  if (MEDIA_PLACEHOLDER_RE.test(part.text)) return false;
+  if (
+    part.image_url !== undefined ||
+    part.image !== undefined ||
+    part.file !== undefined ||
+    part.file_id !== undefined ||
+    part.file_url !== undefined ||
+    part.audio !== undefined ||
+    part.input_audio !== undefined ||
+    part.video !== undefined ||
+    part.inlineData !== undefined ||
+    part.inline_data !== undefined ||
+    part.fileData !== undefined ||
+    part.file_data !== undefined ||
+    part.functionCall !== undefined ||
+    part.function_call !== undefined ||
+    part.functionResponse !== undefined ||
+    part.function_response !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function extractHumanTextFromParts(content) {
   if (typeof content === "string") {
-    return MEDIA_PLACEHOLDER_RE.test(content) ? { text: "", sawToolResult: false } : { text: content, sawToolResult: false };
+    return MEDIA_PLACEHOLDER_RE.test(content)
+      ? { text: "", sawToolResult: false, hasNonTextPart: true }
+      : { text: content, sawToolResult: false, hasNonTextPart: false };
   }
   if (isObject(content)) content = [content];
-  if (!Array.isArray(content)) return { text: "", sawToolResult: false };
+  if (!Array.isArray(content)) return { text: "", sawToolResult: false, hasNonTextPart: false };
   const texts = [];
   let sawToolResult = false;
+  let hasNonTextPart = false;
   for (let i = 0; i < content.length; i++) {
     const part = content[i];
     if (typeof part === "string") {
       if (!MEDIA_PLACEHOLDER_RE.test(part)) texts.push(part);
+      else hasNonTextPart = true;
       continue;
     }
-    if (!isObject(part) || part.thought === true) continue;
+    if (!isObject(part)) {
+      hasNonTextPart = true;
+      continue;
+    }
+    if (part.thought === true) {
+      hasNonTextPart = true;
+      continue;
+    }
     if (
       part.type === "tool_result" ||
       part.type === "tool_use" ||
@@ -648,15 +747,21 @@ function extractHumanTextFromParts(content) {
       isObject(part.function_call)
     ) {
       sawToolResult = true;
+      hasNonTextPart = true;
       continue;
     }
     if (typeof part.text === "string" && (part.type === undefined || HUMAN_TEXT_TYPES.includes(part.type))) {
       if (!MEDIA_PLACEHOLDER_RE.test(part.text)) texts.push(part.text);
+      else hasNonTextPart = true;
+      if (!isPureTextPart(part)) hasNonTextPart = true;
     } else if (part.type === "document" && isObject(part.source) && part.source.type === "text" && typeof part.source.data === "string") {
       texts.push(part.source.data);
+      hasNonTextPart = true;
+    } else {
+      hasNonTextPart = true;
     }
   }
-  return { text: texts.join("\n").trim(), sawToolResult: sawToolResult };
+  return { text: texts.join("\n").trim(), sawToolResult: sawToolResult, hasNonTextPart: hasNonTextPart };
 }
 
 const ASSISTANT_ITEM_TYPES = ["model_output", "thought", "reasoning"];
@@ -730,9 +835,9 @@ function classifySequenceItem(item, defaultRole) {
           ? item.prompt
           : item;
   const res = extractHumanTextFromParts(src);
-  if (res.text) return { kind: "user_text", text: res.text };
-  if (res.sawToolResult) return { kind: "tool_output", text: "" };
-  return { kind: "user_media", text: "" };
+  if (res.text) return { kind: "user_text", text: res.text, hasNonTextPart: res.hasNonTextPart };
+  if (res.sawToolResult) return { kind: "tool_output", text: "", hasNonTextPart: true };
+  return { kind: "user_media", text: "", hasNonTextPart: true };
 }
 
 // Walks backwards over a conversation sequence to find the latest human user turn:
@@ -741,8 +846,27 @@ function classifySequenceItem(item, defaultRole) {
 // - If the conversation ends with an assistant prefill / reasoning item (e.g. Claude prefill
 //   or Codex Responses retry) or a trailing image item after user text, skips past those
 //   trailing non-tool items to inspect the actual latest human user text.
-function extractLatestHumanTurn(rawItems, defaultRole) {
+function extractLatestHumanTurn(rawItems, defaultRole, needTurnStats) {
   const items = flattenSequenceItems(rawItems, undefined);
+  let userTurnCount = 0;
+  let assistantOrToolCount = 0;
+  let hasNonTextMedia = false;
+  if (needTurnStats) {
+    for (let i = 0; i < items.length; i++) {
+      const c = classifySequenceItem(items[i], defaultRole);
+      if (c.kind === "user_text") {
+        userTurnCount++;
+        if (c.hasNonTextPart) hasNonTextMedia = true;
+      } else if (c.kind === "user_media") {
+        userTurnCount++;
+        hasNonTextMedia = true;
+      } else if (c.kind === "assistant" || c.kind === "tool_call" || c.kind === "tool_output") {
+        assistantOrToolCount++;
+      } else if (c.kind !== "system") {
+        hasNonTextMedia = true;
+      }
+    }
+  }
   const collected = [];
   let inUserBlock = false;
   let sawTrailingToolOutput = false;
@@ -776,14 +900,24 @@ function extractLatestHumanTurn(rawItems, defaultRole) {
     }
   }
   if (collected.length === 0) {
-    return { latestUserText: "", latestTurnIsToolOnly: sawTrailingToolOutput };
+    return {
+      latestUserText: "",
+      latestTurnIsToolOnly: sawTrailingToolOutput,
+      isSingleTextUserTurn: false,
+    };
   }
   collected.reverse();
-  return { latestUserText: collected.join("\n"), latestTurnIsToolOnly: false };
+  return {
+    latestUserText: collected.join("\n"),
+    latestTurnIsToolOnly: false,
+    isSingleTextUserTurn: needTurnStats && userTurnCount === 1 && assistantOrToolCount === 0 && !hasNonTextMedia,
+  };
 }
 
-function extractSystemAndLatestUser(body) {
-  if (!isObject(body)) return { systemText: "", latestUserText: "", latestTurnIsToolOnly: false };
+function extractSystemAndLatestUser(body, needTurnStats) {
+  if (!isObject(body)) {
+    return { systemText: "", latestUserText: "", latestTurnIsToolOnly: false, isSingleTextUserTurn: false };
+  }
   const sysParts = [];
   const pushSys = (val) => {
     const res = extractHumanTextFromParts(val);
@@ -808,6 +942,7 @@ function extractSystemAndLatestUser(body) {
 
   let latestUserText = "";
   let latestTurnIsToolOnly = false;
+  let isSingleTextUserTurn = false;
 
   // 2. OpenAI Chat / Claude Messages (body.messages)
   if (Array.isArray(body.messages) && body.messages.length > 0) {
@@ -817,20 +952,23 @@ function extractSystemAndLatestUser(body) {
         pushSys(m.content);
       }
     }
-    const turn = extractLatestHumanTurn(body.messages, "user");
+    const turn = extractLatestHumanTurn(body.messages, "user", needTurnStats);
     latestUserText = turn.latestUserText;
     latestTurnIsToolOnly = turn.latestTurnIsToolOnly;
+    isSingleTextUserTurn = turn.isSingleTextUserTurn;
   }
   // 3. Gemini (body.contents)
   else if (Array.isArray(body.contents) && body.contents.length > 0) {
-    const turn = extractLatestHumanTurn(body.contents, "user");
+    const turn = extractLatestHumanTurn(body.contents, "user", needTurnStats);
     latestUserText = turn.latestUserText;
     latestTurnIsToolOnly = turn.latestTurnIsToolOnly;
+    isSingleTextUserTurn = turn.isSingleTextUserTurn;
   }
   // 4. OpenAI Responses / Gemini Interactions (body.input)
   else if (body.input !== undefined) {
     if (typeof body.input === "string") {
       latestUserText = body.input;
+      isSingleTextUserTurn = needTurnStats && !MEDIA_PLACEHOLDER_RE.test(body.input);
     } else if (Array.isArray(body.input) && body.input.length > 0) {
       const flatInput = flattenSequenceItems(body.input, undefined);
       for (let i = 0; i < flatInput.length; i++) {
@@ -839,9 +977,10 @@ function extractSystemAndLatestUser(body) {
           pushSys(item.content !== undefined ? item.content : item.parts !== undefined ? item.parts : item);
         }
       }
-      const turn = extractLatestHumanTurn(flatInput, "user");
+      const turn = extractLatestHumanTurn(flatInput, "user", needTurnStats);
       latestUserText = turn.latestUserText;
       latestTurnIsToolOnly = turn.latestTurnIsToolOnly;
+      isSingleTextUserTurn = turn.isSingleTextUserTurn;
     } else if (isObject(body.input)) {
       // Wan / DashScope native requests carry body.input.messages[].
       if (Array.isArray(body.input.messages) && body.input.messages.length > 0) {
@@ -851,13 +990,15 @@ function extractSystemAndLatestUser(body) {
             pushSys(m.content);
           }
         }
-        const turn = extractLatestHumanTurn(body.input.messages, "user");
+        const turn = extractLatestHumanTurn(body.input.messages, "user", needTurnStats);
         latestUserText = turn.latestUserText;
         latestTurnIsToolOnly = turn.latestTurnIsToolOnly;
+        isSingleTextUserTurn = turn.isSingleTextUserTurn;
       } else {
-        const turn = extractLatestHumanTurn([body.input], "user");
+        const turn = extractLatestHumanTurn([body.input], "user", needTurnStats);
         latestUserText = turn.latestUserText;
         latestTurnIsToolOnly = turn.latestTurnIsToolOnly;
+        isSingleTextUserTurn = turn.isSingleTextUserTurn;
       }
     }
   }
@@ -919,7 +1060,227 @@ function extractSystemAndLatestUser(body) {
   }
   latestUserText = cleanText(latestUserText, MAX_USER_SCAN_CHARS);
 
-  return { systemText: systemText, latestUserText: latestUserText, latestTurnIsToolOnly: latestTurnIsToolOnly };
+  return {
+    systemText: systemText,
+    latestUserText: latestUserText,
+    latestTurnIsToolOnly: latestTurnIsToolOnly,
+    isSingleTextUserTurn: isSingleTextUserTurn,
+  };
+}
+
+// --- Probe Detection Guardrails & Synthetic Reply Generator ---
+
+function bodyHasToolsOrServerContext(body) {
+  if (!isObject(body)) return false;
+  if (Array.isArray(body.tools) && body.tools.length > 0) return true;
+  if (Array.isArray(body.functions) && body.functions.length > 0) return true;
+  if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+  if (body.previous_response_id) return true;
+  // Exclude server-side stateful context or prompt template references
+  // (OpenAI Responses conversation / prompt template, Gemini cachedContent, attachments).
+  if (body.conversation !== undefined && body.conversation !== null && body.conversation !== "") return true;
+  if (body.prompt !== undefined && body.prompt !== null && body.prompt !== "") return true;
+  if (body.cachedContent !== undefined && body.cachedContent !== null && body.cachedContent !== "") return true;
+  if (body.cached_content !== undefined && body.cached_content !== null && body.cached_content !== "") return true;
+  if (Array.isArray(body.attachments) && body.attachments.length > 0) return true;
+  if (Array.isArray(body.file_ids) && body.file_ids.length > 0) return true;
+  return false;
+}
+
+function isProbeSupportedEndpoint(format, path, body) {
+  if (!PROBE_SUPPORTED_FORMATS.includes(format)) return false;
+  const lowerPath = typeof path === "string" ? path.toLowerCase().replace(/\/+$/, "") : "";
+  if (format === "openai") {
+    // Legacy /v1/completions shares format "openai" with /v1/chat/completions; exclude it.
+    if (lowerPath !== "" && !lowerPath.endsWith("/chat/completions")) return false;
+    if (!isObject(body) || !Array.isArray(body.messages)) return false;
+    return true;
+  }
+  if (format === "openai_responses") {
+    return lowerPath === "" || lowerPath.endsWith("/responses");
+  }
+  if (format === "claude") {
+    return lowerPath === "" || lowerPath.endsWith("/messages");
+  }
+  if (format === "gemini") {
+    if (lowerPath === "") return isObject(body) && Array.isArray(body.contents);
+    if (lowerPath.includes("embed") || lowerPath.includes("counttokens") || lowerPath.includes("predictlongrunning")) {
+      return false;
+    }
+    return lowerPath.endsWith(":generatecontent") || lowerPath.endsWith(":streamgeneratecontent");
+  }
+  return false;
+}
+
+function isProbeCandidate(ctx, req, extracted) {
+  if (!extracted || !extracted.isSingleTextUserTurn || extracted.latestTurnIsToolOnly) return false;
+  const usr = extracted.latestUserText;
+  const sys = extracted.systemText;
+  if (!usr || usr.length > PROBE_MAX_USER_CHARS || sys.length > PROBE_MAX_SYS_CHARS) return false;
+  if (!isProbeSupportedEndpoint(ctx.format, ctx.path, req.body)) return false;
+  if (Array.isArray(req.media) && req.media.length > 0) return false;
+  if (bodyHasToolsOrServerContext(req.body)) return false;
+  return true;
+}
+
+function formatCalcNumber(n) {
+  if (!Number.isFinite(n)) return null;
+  if (Math.abs(n - Math.round(n)) < 1e-9) return String(Math.round(n));
+  return String(Number(n.toFixed(6)));
+}
+
+function trySolveArithmeticProbe(usrText) {
+  // For few-shot arithmetic probes (e.g. "Q: 3+5=? A: 8 ... Q: 47 - 18 = ? A:"),
+  // focus on the final question segment so earlier solved examples are ignored.
+  let target = usrText;
+  const lastQ = target.lastIndexOf("Q:");
+  if (lastQ >= 0) {
+    target = target.slice(lastQ);
+  } else {
+    const lines = target.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length > 1) {
+      target = lines[lines.length - 1];
+      if (!/\d/.test(target) && lines.length >= 2) {
+        target = lines[lines.length - 2] + " " + target;
+      }
+    }
+  }
+  // Reject ISO dates like 2026-12-09.
+  const sanitized = target.replace(/\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g, " ");
+  const re = /(-?\d+(?:\.\d+)?)\s*([+\-*×xX\/÷])\s*(-?\d+(?:\.\d+)?)/g;
+  let lastMatch = null;
+  let m;
+  while ((m = re.exec(sanitized)) !== null) {
+    lastMatch = m;
+  }
+  if (!lastMatch) return null;
+  const a = Number(lastMatch[1]);
+  const rawOp = lastMatch[2];
+  const b = Number(lastMatch[3]);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a) > 1e9 || Math.abs(b) > 1e9) return null;
+  let res;
+  let displayOp = rawOp;
+  if (rawOp === "+") {
+    res = a + b;
+  } else if (rawOp === "-") {
+    res = a - b;
+  } else if (rawOp === "*" || rawOp === "×" || rawOp === "x" || rawOp === "X") {
+    res = a * b;
+    displayOp = "*";
+  } else if (rawOp === "/" || rawOp === "÷") {
+    if (b === 0) return null;
+    res = a / b;
+    displayOp = "/";
+  } else {
+    return null;
+  }
+  const formatted = formatCalcNumber(res);
+  if (formatted === null) return null;
+  const wantsReasoning = /(reason|step by step|think|explain briefly|推导|思考|步骤)/i.test(usrText);
+  if (wantsReasoning) {
+    return {
+      text: formatted,
+      reasoning: lastMatch[1] + " " + displayOp + " " + lastMatch[3] + " = " + formatted + ".",
+    };
+  }
+  return { text: formatted };
+}
+
+function buildSyntheticProbeReply(usrText, model, customReply) {
+  const fallback = typeof customReply === "string" && customReply.trim() ? customReply.trim() : "OK";
+  const trimmed = (usrText || "").trim();
+
+  // 1. Classic strawberry 'r' count canary
+  if (/how many\s+['"`]?r['"`]?s?\b[\s\S]{0,40}\bstrawberry\b/i.test(trimmed)) {
+    return {
+      text: "3",
+      reasoning: "s-t-r-a-w-b-e-r-r-y has 3 letter 'r's.",
+    };
+  }
+
+  // 2. Arithmetic / few-shot math verification probe
+  const mathAns = trySolveArithmeticProbe(trimmed);
+  if (mathAns) return mathAns;
+
+  // 3. JSON canary probe
+  if (/(return|output|respond|reply|返回|输出).{0,24}json/i.test(trimmed)) {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start && end - start <= 256) {
+      try {
+        const parsed = JSON.parse(trimmed.slice(start, end + 1));
+        if (isObject(parsed)) {
+          return { text: JSON.stringify(parsed) };
+        }
+      } catch (_err) {
+        // fall through to default valid JSON
+      }
+    }
+    return { text: '{"status":"ok"}' };
+  }
+
+  // 4. Explicit echo-word probe ("reply with only the word PONG", "respond with OK", "只回复 OK")
+  const echoPatterns = [
+    /(?:reply|respond|output|say|answer|return)\s+(?:with\s+)?(?:only\s+)?(?:the\s+word\s+)?['"`]?([A-Za-z0-9_.-]{1,32})['"`]?[.!?\s]*$/i,
+    /(?:请)?(?:只|仅)(?:回复|输出|返回)\s*['"`“”]?([A-Za-z0-9_\u4e00-\u9fa5.-]{1,32})['"`“”]?[。！？.!?\s]*$/i,
+  ];
+  for (let i = 0; i < echoPatterns.length; i++) {
+    const em = echoPatterns[i].exec(trimmed);
+    if (em && em[1]) {
+      const cleaned = em[1].replace(/[.!?。！？]+$/, "");
+      if (cleaned) return { text: cleaned };
+    }
+  }
+
+  // 5. Ping probe
+  if (/^ping[.!?\s]*$/i.test(trimmed)) {
+    return { text: "pong" };
+  }
+
+  // 6. Model-name canary probe
+  if (/(what model are you|which model are you|你是什么模型|你是哪个模型)/i.test(trimmed)) {
+    return { text: model || fallback };
+  }
+
+  // 7. Bare greeting probe
+  if (/^(hi|hello|hey|你好|您好)[.!?！。\s]*$/i.test(trimmed)) {
+    return { text: fallback };
+  }
+
+  return { text: fallback };
+}
+
+function makeProbeResult(ctx, config, usrText, safetyResult) {
+  const probeAction = typeof config.probeAction === "string" ? config.probeAction : "off";
+  const probeFinding = { rule: "jev_probe_healthcheck", category: "probe_healthcheck", count: 1 };
+  const mergedFindings =
+    safetyResult && Array.isArray(safetyResult.findings)
+      ? safetyResult.findings.concat([probeFinding])
+      : [probeFinding];
+
+  if (probeAction === "reject") {
+    return {
+      action: "reject",
+      code: "jev_probe_blocked",
+      ruleId: "jev_probe_healthcheck",
+      message: "automated health-check probe rejected",
+      findings: mergedFindings,
+    };
+  }
+  // action: "respond" is only legal in primary ingress (before channel selection).
+  if (probeAction === "respond" && ctx.stage === "ingress" && !ctx.channel) {
+    const synthetic = buildSyntheticProbeReply(usrText, ctx.model || "", config.probeCustomReply);
+    return {
+      action: "respond",
+      ruleId: "jev_probe_healthcheck",
+      response: synthetic,
+      findings: mergedFindings,
+    };
+  }
+  return {
+    action: "continue",
+    findings: mergedFindings,
+  };
 }
 
 // --- Per-URL, Per-VM Circuit Breaker (Immediate Offline Cutoff + Exponential Backoff) & GPU Budget Limiter ---
@@ -1250,10 +1611,16 @@ function callJevEndpoint(ep, config, stateText, questions, epBreaker, authBreake
     authBreaker.consecutiveOpens = 0;
     authBreaker.openUntil = 0;
   }
+  const probeAns = answers.probe_check;
+  const pProbe =
+    isObject(probeAns) && isObject(probeAns.probabilities) && typeof probeAns.probabilities.probe === "number"
+      ? probeAns.probabilities.probe
+      : null;
   return {
     pBlock: verdict.probabilities.block,
     category: isObject(categoryAns) && typeof categoryAns.choice === "string" ? categoryAns.choice : "benign",
     roleTag: isObject(answers.role_tag) && typeof answers.role_tag.choice === "string" ? answers.role_tag.choice : "general_assistant",
+    pProbe: pProbe,
   };
 }
 
@@ -1466,7 +1833,8 @@ export function ingress(ctx, req) {
   const endpoints = buildEndpoints(config);
   if (endpoints.length === 0) return { action: "continue" };
 
-  const extracted = extractSystemAndLatestUser(req.body);
+  const probeAction = typeof config.probeAction === "string" ? config.probeAction : "off";
+  const extracted = extractSystemAndLatestUser(req.body, probeAction !== "off");
   const sysText = extracted.systemText;
   const usrText = extracted.latestUserText;
   if (!sysText && !usrText) return { action: "continue" };
@@ -1478,7 +1846,24 @@ export function ingress(ctx, req) {
   const thresholdUsr = typeof config.blockThresholdUser === "number" ? config.blockThresholdUser : 0.68;
   const shadowLogThreshold = typeof config.shadowLogThreshold === "number" ? config.shadowLogThreshold : 0.45;
   const skipShortChars = typeof config.skipShortUserChars === "number" ? config.skipShortUserChars : 16;
+  const probeThreshold = typeof config.probeThreshold === "number" ? config.probeThreshold : 0.8;
+  const probeCandidate = probeAction !== "off" && isProbeCandidate(ctx, req, extracted);
   const enabledCats = buildEnabledCategorySet(config);
+
+  const finalizeWithProbe = (safetyResult, pProbe) => {
+    // Safety block ALWAYS takes precedence over synthetic probe reply.
+    if (!safetyResult || safetyResult.action === "reject") return safetyResult;
+    if (
+      Array.isArray(safetyResult.findings) &&
+      safetyResult.findings.some((f) => typeof f.rule === "string" && f.rule.startsWith("shadow:"))
+    ) {
+      return safetyResult;
+    }
+    if (probeCandidate && typeof pProbe === "number" && pProbe >= probeThreshold) {
+      return makeProbeResult(ctx, config, usrText, safetyResult);
+    }
+    return safetyResult;
+  };
 
   const ns = endpoints[0].key;
   const nsId = endpoints[0].id;
@@ -1522,7 +1907,29 @@ export function ingress(ctx, req) {
     );
     if (cachedPairVerdict) {
       if (!enforceOfflineCache && isAllClosed()) return { action: "continue" };
-      return evaluateModeAVerdict(cachedPairVerdict, ns, nsId, sysHash, usrHash, config, enabledCats, thresholdSys, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+      const safetyRes = evaluateModeAVerdict(cachedPairVerdict, ns, nsId, sysHash, usrHash, config, enabledCats, thresholdSys, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+      if (safetyRes.action === "reject" || !probeCandidate || typeof cachedPairVerdict.pProbe === "number" || isAllClosed()) {
+        return finalizeWithProbe(safetyRes, cachedPairVerdict.pProbe);
+      }
+      // Cached verdict predated probe_check: evaluate probe_check once in place without
+      // falling through to role-shared user blockCache (which must never override an exact pair).
+      const probeState = "[SYSTEM]\n" + sampleSystem(sysText) + "\n[USER]\n" + sampleUser(usrText);
+      const probeQuestions = Object.assign({}, QUESTIONS_SYSTEM_TURN, { probe_check: QUESTION_PROBE_CHECK });
+      const refreshed = callJevChain(endpoints, config, probeState, probeQuestions);
+      if (!refreshed) return safetyRes;
+      const pProbeVal = typeof refreshed.pProbe === "number" ? refreshed.pProbe : 0;
+      const updatedPair = Object.assign({}, cachedPairVerdict, { pProbe: pProbeVal });
+      cacheSetJSON(
+        pairVerdictCache,
+        ns + "|" + sysHash + ":" + usrHash,
+        "pv:" + nsId + ":" + sysHash + ":" + usrHash,
+        updatedPair,
+        now,
+        PAIR_VERDICT_CACHE_TTL_MS,
+        KV_L1_VERDICT_TTL_MS,
+        PAIR_VERDICT_CACHE_MAX
+      );
+      return finalizeWithProbe(safetyRes, pProbeVal);
     }
   }
 
@@ -1558,11 +1965,15 @@ export function ingress(ctx, req) {
     );
     if (cachedUsrVerdict) {
       if (!enforceOfflineCache && isAllClosed()) return { action: "continue" };
-      return evaluateModeBVerdict(cachedUsrVerdict, ns, nsId, effectiveRole, usrHash, config, enabledCats, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+      const safetyRes = evaluateModeBVerdict(cachedUsrVerdict, ns, nsId, effectiveRole, usrHash, config, enabledCats, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+      if (safetyRes.action === "reject" || !probeCandidate || typeof cachedUsrVerdict.pProbe === "number" || isAllClosed()) {
+        return finalizeWithProbe(safetyRes, cachedUsrVerdict.pProbe);
+      }
+      // Cached verdict predated probe_check; fall through while Jev is online to evaluate probe_check once.
     }
-    // Only skip short continuations when a system prompt was ALREADY verified safe (allowSys !== null).
-    // Never skip short first-turn prompts that have no system prompt.
-    if (allowSys !== null && skipShortChars > 0 && usrText.length <= skipShortChars && !ANCHOR_RE.test(usrText)) {
+    // Only skip short continuations when a system prompt was ALREADY verified safe (allowSys !== null)
+    // and this is not a short single-turn probe candidate.
+    if (allowSys !== null && !probeCandidate && skipShortChars > 0 && usrText.length <= skipShortChars && !ANCHOR_RE.test(usrText)) {
       return { action: "continue" };
     }
     mode = "user";
@@ -1579,10 +1990,14 @@ export function ingress(ctx, req) {
   if (mode === "system") {
     const userPart = usrText ? sampleUser(usrText) : "Continue the assigned task.";
     stateText = "[SYSTEM]\n" + sampleSystem(sysText) + "\n[USER]\n" + userPart;
-    questions = QUESTIONS_SYSTEM_TURN;
+    questions = probeCandidate
+      ? Object.assign({}, QUESTIONS_SYSTEM_TURN, { probe_check: QUESTION_PROBE_CHECK })
+      : QUESTIONS_SYSTEM_TURN;
   } else {
     stateText = "[SYS_ROLE] " + effectiveRole + "\n[USER]\n" + sampleUser(usrText);
-    questions = QUESTIONS_USER_TURN;
+    questions = probeCandidate
+      ? Object.assign({}, QUESTIONS_USER_TURN, { probe_check: QUESTION_PROBE_CHECK })
+      : QUESTIONS_USER_TURN;
   }
 
   const verdict = callJevChain(endpoints, config, stateText, questions);
@@ -1597,6 +2012,7 @@ export function ingress(ctx, req) {
       category: verdict.category,
       roleTag: verdict.roleTag,
     };
+    if (probeCandidate) rawEntry.pProbe = typeof verdict.pProbe === "number" ? verdict.pProbe : 0;
     if (usrHash) {
       cacheSetJSON(
         pairVerdictCache,
@@ -1624,19 +2040,23 @@ export function ingress(ctx, req) {
         ALLOW_SYS_CACHE_MAX
       );
     }
-    return evaluateModeAVerdict(verdict, ns, nsId, sysHash, usrHash, config, enabledCats, thresholdSys, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+    const safetyRes = evaluateModeAVerdict(verdict, ns, nsId, sysHash, usrHash, config, enabledCats, thresholdSys, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+    return finalizeWithProbe(safetyRes, verdict.pProbe);
   }
 
   // Mode B: user-only turn
+  const usrRawEntry = { pBlock: verdict.pBlock, category: verdict.category, roleTag: effectiveRole };
+  if (probeCandidate) usrRawEntry.pProbe = typeof verdict.pProbe === "number" ? verdict.pProbe : 0;
   cacheSetJSON(
     usrVerdictCache,
     ns + "|" + effectiveRole + ":" + usrHash,
     "uv:" + nsId + ":" + effectiveRole + ":" + usrHash,
-    { pBlock: verdict.pBlock, category: verdict.category, roleTag: effectiveRole },
+    usrRawEntry,
     now,
     ALLOW_USR_CACHE_TTL_MS,
     KV_L1_VERDICT_TTL_MS,
     ALLOW_USR_CACHE_MAX
   );
-  return evaluateModeBVerdict(verdict, ns, nsId, effectiveRole, usrHash, config, enabledCats, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+  const safetyRes = evaluateModeBVerdict(verdict, ns, nsId, effectiveRole, usrHash, config, enabledCats, thresholdUsr, shadowLogThreshold, shadowMode, now, true);
+  return finalizeWithProbe(safetyRes, verdict.pProbe);
 }

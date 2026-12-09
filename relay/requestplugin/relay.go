@@ -46,6 +46,55 @@ func planOf(c *gin.Context) *Plan {
 // the request, it starts capturing the response for Report; Reply starts it
 // for those a channel attempt brings.
 func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	if existing := planOf(c); existing != nil && existing.ingressDone && existing.ingressFormat == format {
+		// PreDistributeIngress already ran primary ingress before channel selection.
+		// If channel selection resolved an auto group that brings additional group-scoped
+		// instances into scope, run only those newly-scoped instances now.
+		currentGroup := requestGroup(c)
+		if currentGroup == existing.ingressGroup {
+			return existing.ingressSteps, existing.ingressRecord, existing.ingressErr
+		}
+		model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+		existing.capture(c, currentGroup, model, 0, nil)
+		var pending []*request_plugin_setting.Instance
+		for _, inst := range existing.scope(StageIngress, currentGroup, model, 0, nil) {
+			if !existing.ingressRan[inst.ID] {
+				pending = append(pending, inst)
+			}
+		}
+		if len(pending) == 0 {
+			return existing.ingressSteps, existing.ingressRecord, existing.ingressErr
+		}
+		read := readStageBody(c)
+		user, token := requester(c)
+		outcome := existing.Run(c.Request.Context(), Call{
+			Stage:    StageIngress,
+			Late:     true,
+			Unpriced: true,
+			Format:   string(format),
+			Path:   c.Request.URL.Path,
+			Model:  model,
+			Group:  currentGroup,
+			User:   user,
+			Token:  token,
+			Body:   read.body,
+			form:   read.form,
+		})
+		for _, inst := range pending {
+			existing.ingressRan[inst.ID] = true
+		}
+		steps := append(existing.ingressSteps, auditSteps(outcome)...)
+		record := append(existing.ingressRecord, outcome.Record...)
+		if apiErr := settle(c, outcome); apiErr != nil {
+			return steps, record, apiErr
+		}
+		if read.body != nil && !bytes.Equal(outcome.Body, read.body) {
+			if err := read.replace(c, outcome.Body); err != nil {
+				return steps, record, storeBodyError(err)
+			}
+		}
+		return steps, record, nil
+	}
 	plan := NewPlan()
 	if plan == nil {
 		return nil, nil, nil
@@ -94,6 +143,12 @@ func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (
 	steps := auditSteps(outcome)
 	if apiErr := settle(c, outcome); apiErr != nil {
 		return false, steps, outcome.Record, apiErr
+	}
+	if outcome.Responded != nil && p.submission == nil {
+		p.responded = outcome.Responded
+		p.respondedModel = model
+		p.respondedBody = read.body
+		return false, steps, outcome.Record, nil
 	}
 	if read.body == nil || bytes.Equal(outcome.Body, read.body) {
 		return false, steps, outcome.Record, nil
@@ -616,6 +671,7 @@ type DryRunHeaders struct {
 // which a relay request never logs; Record is what a user's log shows.
 type DryRunResult struct {
 	Rejected        *Rejection                        `json:"rejected"`
+	Responded       *SyntheticResponse                `json:"responded,omitempty"`
 	Failed          *Failure                          `json:"failed"`
 	Steps           []Step                            `json:"steps"`
 	Record          []relaycommon.RequestPluginRecord `json:"record"`
@@ -673,8 +729,8 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 		outcome := plan.Run(ctx, call)
 		result.Steps = append(result.Steps, outcome.Steps...)
 		result.Record = append(result.Record, outcome.Record...)
-		if outcome.Rejected != nil || outcome.Failed != nil {
-			result.Rejected, result.Failed = outcome.Rejected, outcome.Failed
+		if outcome.Rejected != nil || outcome.Responded != nil || outcome.Failed != nil {
+			result.Rejected, result.Responded, result.Failed = outcome.Rejected, outcome.Responded, outcome.Failed
 			break
 		}
 		if outcome.Reasoning != nil {
@@ -685,7 +741,7 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	result.Body = call.Body
 	if input.Reply != nil {
 		result.Reply = []byte("null")
-		if result.Rejected == nil && result.Failed == nil {
+		if result.Rejected == nil && result.Responded == nil && result.Failed == nil {
 			call.Channel, call.Bound = input.Channel, input.Bound
 			result.Reply, _ = common.Marshal(dryRunReply(ctx, plan, call, *input.Reply, &result))
 		}

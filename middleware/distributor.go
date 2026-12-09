@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -97,6 +98,11 @@ func Distribute() func(c *gin.Context) {
 					}
 				}
 			}
+		}
+		_, pinnedEndpoint := c.Get(jsplugin.ContextKeyPinnedEndpoint)
+		_, pinnedPlugin := c.Get(jsplugin.ContextKeyPinnedPlugin)
+		if !pinned && !pinnedEndpoint && !pinnedPlugin && c.GetString("expected_task_plugin_key") == "" && shouldSelectChannel && requestplugin.PreDistributeIngress(c, modelRequest.Model) {
+			return
 		}
 		if pinned || shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)

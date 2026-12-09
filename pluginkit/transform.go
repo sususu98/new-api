@@ -34,6 +34,7 @@ const (
 	maxTransformTextRunes     = 256
 	maxTransformNoticeRunes   = 200
 	maxTransformNoticeLocales = 8
+	maxTransformResponseRunes = 16384
 )
 
 // Limits on a reply hook result, part of the published plugin contract.
@@ -219,14 +220,23 @@ type TransformFinding struct {
 	Count    int    `json:"count"`
 }
 
+// TransformResponse is a synthetic short-circuit reply an ingress hook asks
+// the host to return directly to the client without calling an upstream channel.
+type TransformResponse struct {
+	Text      string `json:"text"`
+	Reasoning string `json:"reasoning,omitempty"`
+	Status    int    `json:"status,omitempty"`
+}
+
 // TransformResult is a stage hook result whose shape CallTransform checked.
 type TransformResult struct {
-	Action   string          // "continue" or "reject"
-	Effects  json.RawMessage // raw JSON array, nil when absent; the caller decodes per stage
+	Action   string             // "continue", "reject" or "respond"
+	Effects  json.RawMessage    // raw JSON array, nil when absent; the caller decodes per stage
 	Findings []TransformFinding
 	Code     string
 	Message  string
 	RuleID   string
+	Response *TransformResponse // non-nil only when Action == "respond" (ingress only)
 	// Notice is the plugin's plain explanation of what it did, which the host
 	// shows users in the log; nil when absent.
 	Notice LocalizedText
@@ -334,7 +344,7 @@ func (p *LoadedPlugin) CallTransform(ctx context.Context, tctx TransformContext,
 		failure.classify(err)
 		return TransformResult{}, failure
 	}
-	decoded, reason := decodeTransformResult(result, effects)
+	decoded, reason := decodeTransformResult(result, effects, tctx.Stage)
 	if reason != "" {
 		failure.Class, failure.reason = TransformErrorResult, reason
 		return TransformResult{}, failure
@@ -417,10 +427,10 @@ func (e *TransformError) classify(err error) {
 }
 
 // decodeTransformResult checks a stage hook result: {action: "continue",
-// effects?, findings?} or {action: "reject", code, message?, ruleId?,
-// findings?}. The reason it returns names the member at fault, never its
-// value.
-func decodeTransformResult(result any, effects json.RawMessage) (TransformResult, string) {
+// effects?, findings?}, {action: "reject", code, message?, ruleId?,
+// findings?}, or {action: "respond", response, ruleId?, findings?} (ingress
+// only). The reason it returns names the member at fault, never its value.
+func decodeTransformResult(result any, effects json.RawMessage, stage string) (TransformResult, string) {
 	object, ok := result.(map[string]any)
 	if !ok {
 		return TransformResult{}, "the result must be an object"
@@ -461,8 +471,48 @@ func decodeTransformResult(result any, effects json.RawMessage) (TransformResult
 			}
 			*member.target = text
 		}
+	case "respond":
+		if stage != "ingress" {
+			return TransformResult{}, `action "respond" is only allowed in ingress`
+		}
+		if err := allowMembers(object, "", "action", "response", "ruleId", "findings", "notice"); err != nil {
+			return TransformResult{}, err.Error()
+		}
+		ruleID, err := optionalString(object, "ruleId", "")
+		if err != nil || utf8.RuneCountInString(ruleID) > maxTransformTextRunes {
+			return TransformResult{}, fmt.Sprintf("ruleId must be a string of at most %d characters", maxTransformTextRunes)
+		}
+		decoded.RuleID = ruleID
+		respObj, ok := object["response"].(map[string]any)
+		if !ok {
+			return TransformResult{}, "response must be an object"
+		}
+		if err := allowMembers(respObj, "response", "text", "reasoning", "status"); err != nil {
+			return TransformResult{}, err.Error()
+		}
+		text, err := optionalString(respObj, "text", "response")
+		if err != nil || text == "" || utf8.RuneCountInString(text) > maxTransformResponseRunes {
+			return TransformResult{}, fmt.Sprintf("response.text must be a non-empty string of at most %d characters", maxTransformResponseRunes)
+		}
+		reasoning, err := optionalString(respObj, "reasoning", "response")
+		if err != nil || utf8.RuneCountInString(reasoning) > maxTransformResponseRunes {
+			return TransformResult{}, fmt.Sprintf("response.reasoning must be a string of at most %d characters", maxTransformResponseRunes)
+		}
+		status := 200
+		if respObj["status"] != nil {
+			st, isInt := integerValue(respObj["status"])
+			if !isInt || st < 200 || st > 299 {
+				return TransformResult{}, "response.status must be an integer from 200 to 299"
+			}
+			status = int(st)
+		}
+		decoded.Response = &TransformResponse{
+			Text:      text,
+			Reasoning: reasoning,
+			Status:    status,
+		}
 	default:
-		return TransformResult{}, `action must be "continue" or "reject"`
+		return TransformResult{}, `action must be "continue", "reject" or "respond"`
 	}
 	return decoded, ""
 }

@@ -97,6 +97,18 @@ type Plan struct {
 	// for a plugin scope instance to run: the confirmed one and the one its
 	// plugin declares now.
 	scopes map[string][]*request_plugin_setting.Scope
+	// responded holds a synthetic reply when ingress short-circuited the request.
+	responded      *SyntheticResponse
+	respondedModel string
+	respondedBody  []byte
+	// Pre-distribution ingress cache (populated by PreDistributeIngress before
+	// channel selection so controller.Relay's Ingress call does not re-run it).
+	ingressDone   bool
+	ingressFormat types.RelayFormat
+	ingressGroup  string
+	ingressSteps  []relaycommon.RequestPluginStep
+	ingressRecord []relaycommon.RequestPluginRecord
+	ingressErr    *types.NewAPIError
 }
 
 // NewPlan takes the plan of a new request: nil when no enabled instance has
@@ -340,9 +352,10 @@ type Outcome struct {
 	Steps     []Step
 	// Record is the public record of the instances that changed the request,
 	// found something or stopped it.
-	Record   []relaycommon.RequestPluginRecord
-	Rejected *Rejection
-	Failed   *Failure
+	Record    []relaycommon.RequestPluginRecord
+	Rejected  *Rejection
+	Responded *SyntheticResponse
+	Failed    *Failure
 }
 
 // Run runs call.Stage on the instances in scope. It stops at the first
@@ -413,6 +426,21 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 			outcome.Rejected = &Rejection{Instance: instance.ID, Code: next.reject.Code, Message: next.reject.Message}
 			return outcome
 		}
+		if next.respond != nil {
+			step.Action, step.RuleID = "respond", next.respond.RuleID
+			outcome.Steps = append(outcome.Steps, step)
+			if recorded(next.record) {
+				outcome.Record = append(outcome.Record, next.record)
+			}
+			outcome.Responded = &SyntheticResponse{
+				Instance:  instance.ID,
+				RuleID:    next.respond.RuleID,
+				Text:      next.respond.Response.Text,
+				Reasoning: next.respond.Response.Reasoning,
+				Status:    next.respond.Response.Status,
+			}
+			return outcome
+		}
 		step.Action, step.Effects = "continue", next.effects
 		outcome.Steps = append(outcome.Steps, step)
 		if recorded(next.record) {
@@ -436,6 +464,7 @@ type change struct {
 	effects   int
 	findings  []jsplugin.TransformFinding
 	reject    *jsplugin.TransformResult
+	respond   *jsplugin.TransformResult
 	record    relaycommon.RequestPluginRecord
 }
 
@@ -498,6 +527,14 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	}
 	if result.Action == "reject" {
 		next.reject = &result
+		return next, "", nil
+	}
+	if result.Action == "respond" {
+		if call.Stage != StageIngress || call.Late || p.submission != nil || p.socket || result.Response == nil ||
+			!CanWriteSyntheticResponse(types.RelayFormat(call.Format), call.Path) {
+			return change{}, errorInvalidEffect, fmt.Errorf("action respond is not supported for format %s path %s", call.Format, call.Path)
+		}
+		next.respond = &result
 		return next, "", nil
 	}
 	if len(result.Effects) == 0 {
