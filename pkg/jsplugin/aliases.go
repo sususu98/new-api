@@ -37,6 +37,7 @@ type (
 	HostProtocolDefinition = pluginkit.HostProtocolDefinition
 	HostProtocolOperation  = pluginkit.HostProtocolOperation
 	JSONState              = pluginkit.JSONState
+	KVStore                = pluginkit.KVStore
 	LoadedPlugin           = pluginkit.LoadedPlugin
 	LocalizedText          = pluginkit.LocalizedText
 	LoginContext           = pluginkit.LoginContext
@@ -161,6 +162,7 @@ var (
 	RedactCredentialLines       = pluginkit.RedactCredentialLines
 	RelayRouteKey               = pluginkit.RelayRouteKey
 	ResolveRouteAction          = pluginkit.ResolveRouteAction
+	SetKVStore                  = pluginkit.SetKVStore
 	SetParamOverrideFunc        = pluginkit.SetParamOverrideFunc
 	SplitProviderConverter      = pluginkit.SplitProviderConverter
 	SupportsHostProtocol        = pluginkit.SupportsHostProtocol

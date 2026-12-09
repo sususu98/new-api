@@ -67,6 +67,7 @@ func init() {
 		MaxStreamEventBytes:     func() int { return constant.StreamScannerMaxBufferMB << 20 },
 		ReservedRouteNamespaces: reservedRouteNamespaces,
 		ReservedKeys:            []string{"api"},
+		KV:                      redisKVStore{},
 		Debug:                   logger.LogDebug,
 	})
 }

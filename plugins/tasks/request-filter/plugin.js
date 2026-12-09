@@ -6,7 +6,7 @@ export const meta = {
     en: "Rejects requests whose text matches a keyword, regular expression, or multi-signal combination rule",
     zh: "拒绝文本命中关键词、正则表达式或多信号组合规则的请求",
   },
-  version: "1.1.5",
+  version: "1.2.0",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -131,6 +131,7 @@ export const meta = {
             },
             signalA: {
               type: "string",
+              format: "textarea",
               title: { en: "Signal group A (one per line)", zh: "信号组 A（每行一条）" },
               minLength: 1,
               maxLength: 32768,
@@ -143,6 +144,7 @@ export const meta = {
             },
             signalB: {
               type: "string",
+              format: "textarea",
               title: { en: "Signal group B (optional, one per line)", zh: "信号组 B（可选，每行一条）" },
               default: "",
               maxLength: 32768,
@@ -155,6 +157,7 @@ export const meta = {
             },
             signalC: {
               type: "string",
+              format: "textarea",
               title: { en: "Signal group C (optional, one per line)", zh: "信号组 C（可选，每行一条）" },
               default: "",
               maxLength: 32768,
@@ -164,6 +167,26 @@ export const meta = {
               title: { en: "Min hits in C", zh: "C 组最少命中条数" },
               minimum: 1,
               default: 1,
+            },
+            excludeSignal: {
+              type: "string",
+              format: "textarea",
+              title: { en: "Exclude signals (optional, one per line)", zh: "豁免信号（可选，每行一条）" },
+              description: {
+                en: "If any pattern here matches in the combo's scope, this combo rule does not trigger",
+                zh: "同作用域内命中任一豁免特征时，该组合规则不触发（用于防误杀）",
+              },
+              default: "",
+              maxLength: 32768,
+            },
+            requireNoTools: {
+              type: "boolean",
+              title: { en: "Only when request has no tools", zh: "仅限无工具定义请求" },
+              description: {
+                en: "Skip this combo rule when the request declares tools/functions (protects coding agents from RP/writing rules)",
+                zh: "请求声明了 tools/functions 时跳过该组合规则（防止编码助手误伤）",
+              },
+              default: false,
             },
           },
         },
@@ -948,15 +971,78 @@ function compileComboRules(config) {
       const grp = compileSignalGroup(specs[s][0], specs[s][1], gType, gCase, 'Combo rule "' + id + '" group ' + specs[s][2]);
       if (grp) groups.push(grp);
     }
+    const excludeGrp = compileSignalGroup(combo.excludeSignal, 1, gType, gCase, 'Combo rule "' + id + '" excludeSignal');
     if (groups.length > 0) {
       compiled.push({
         id: id,
         scopes: normalizeScopes(combo.scope, false),
         groups: groups,
+        excludes: excludeGrp ? excludeGrp.matchers : null,
+        requireNoTools: combo.requireNoTools === true,
       });
     }
   }
   return compiled;
+}
+
+// Bounded VM-local cache of compiled rules/combos keyed by serialized rule config
+// so high-RPM requests avoid recompiling 100+ RegExp objects per call.
+const COMPILED_CONFIG_CACHE_MAX = 64;
+const compiledConfigCache = new Map();
+
+function getCompiledConfig(config) {
+  const rulesRaw = config.rules || [];
+  const combosRaw = config.comboRules || [];
+  if (rulesRaw.length === 0 && combosRaw.length === 0) {
+    return { rules: [], comboRules: [], computeLowered: false };
+  }
+  const cacheKey = JSON.stringify([rulesRaw, combosRaw]);
+  const cached = compiledConfigCache.get(cacheKey);
+  if (cached) {
+    compiledConfigCache.delete(cacheKey);
+    compiledConfigCache.set(cacheKey, cached);
+    return cached;
+  }
+  const rules = compileRules(config);
+  const comboRules = compileComboRules(config);
+  const entry = {
+    rules: rules,
+    comboRules: comboRules,
+    computeLowered: needsLoweredVariants(rules, comboRules),
+  };
+  if (compiledConfigCache.size >= COMPILED_CONFIG_CACHE_MAX) {
+    const oldestKey = compiledConfigCache.keys().next().value;
+    if (oldestKey !== undefined) compiledConfigCache.delete(oldestKey);
+  }
+  compiledConfigCache.set(cacheKey, entry);
+  return entry;
+}
+
+function isRealtimeRequest(ctx) {
+  if (!ctx) return false;
+  if (ctx.format === "openai_realtime") return true;
+  if (typeof ctx.path === "string") {
+    const p = ctx.path.split("?")[0];
+    if (p === "/v1/realtime" || p.endsWith("/realtime")) return true;
+  }
+  return false;
+}
+
+// Returns true if tools are declared, false if tool absence is confirmed, or null if unknown
+// (e.g. Realtime client events where the host strips session.tools before ingress).
+function requestHasToolDeclarations(body, ctx) {
+  if (!isObject(body)) return isRealtimeRequest(ctx) ? null : false;
+  if (Array.isArray(body.tools) && body.tools.length > 0) return true;
+  if (isObject(body.tools) && Object.keys(body.tools).length > 0) return true;
+  if (Array.isArray(body.functions) && body.functions.length > 0) return true;
+  if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+  if (Array.isArray(body.messages)) {
+    for (let i = 0; i < body.messages.length; i++) {
+      const m = body.messages[i];
+      if (isObject(m) && Array.isArray(m.tools) && m.tools.length > 0) return true;
+    }
+  }
+  return isRealtimeRequest(ctx) ? null : false;
 }
 
 function needsLoweredVariants(rules, comboRules) {
@@ -969,6 +1055,12 @@ function needsLoweredVariants(rules, comboRules) {
       const matchers = groups[g].matchers;
       for (let m = 0; m < matchers.length; m++) {
         if (!matchers[m].regex && !matchers[m].caseSensitive) return true;
+      }
+    }
+    const excludes = comboRules[i].excludes;
+    if (excludes) {
+      for (let e = 0; e < excludes.length; e++) {
+        if (!excludes[e].regex && !excludes[e].caseSensitive) return true;
       }
     }
   }
@@ -1001,7 +1093,11 @@ function prepareEntries(entries, normalize, computeLowered) {
   return prepared;
 }
 
-function comboMatches(combo, prepared) {
+function comboMatches(combo, prepared, hasTools) {
+  // requireNoTools requires positively confirmed absence of tool declarations
+  // (hasTools === false). In hooks like reply where request tools are unknown
+  // (hasTools === null), never assume toolless and never override ingress exemption.
+  if (combo.requireNoTools && hasTools !== false) return false;
   for (let g = 0; g < combo.groups.length; g++) {
     const group = combo.groups[g];
     let groupHits = 0;
@@ -1021,6 +1117,15 @@ function comboMatches(combo, prepared) {
       }
     }
     if (groupHits < group.minHits) return false;
+  }
+  if (combo.excludes && combo.excludes.length > 0) {
+    for (let e = 0; e < combo.excludes.length; e++) {
+      const matcher = combo.excludes[e];
+      for (let i = 0; i < prepared.length; i++) {
+        if (!scopeMatches(combo.scopes, prepared[i].scope)) continue;
+        if (matcherMatchesPrepared(matcher, prepared[i])) return false;
+      }
+    }
   }
   return true;
 }
@@ -1046,10 +1151,10 @@ function matchSingleRules(rules, prepared) {
   return "";
 }
 
-function matchComboRules(comboRules, prepared) {
+function matchComboRules(comboRules, prepared, hasTools) {
   if (comboRules.length === 0 || prepared.length === 0) return "";
   for (const combo of comboRules) {
-    if (comboMatches(combo, prepared)) return combo.id;
+    if (comboMatches(combo, prepared, hasTools)) return combo.id;
   }
   return "";
 }
@@ -1073,9 +1178,9 @@ function matchKeywords(config, prepared, normalize) {
   return "";
 }
 
-function firstMatchPrepared(config, rules, comboRules, prepared, normalize) {
+function firstMatchPrepared(config, rules, comboRules, prepared, normalize, hasTools) {
   let ruleId = matchSingleRules(rules, prepared);
-  if (ruleId === "") ruleId = matchComboRules(comboRules, prepared);
+  if (ruleId === "") ruleId = matchComboRules(comboRules, prepared, hasTools);
   if (ruleId === "") ruleId = matchKeywords(config, prepared, normalize);
   return ruleId;
 }
@@ -1100,24 +1205,60 @@ function attachmentEntries(body) {
 // asked: at ingress. When attachments are present, comboRules evaluate across
 // the merged body + attachment entries so signals split between prompt text
 // and attached documents are caught as one request.
+function comboRulesHaveExcludes(comboRules) {
+  for (let i = 0; i < comboRules.length; i++) {
+    if (comboRules[i].excludes && comboRules[i].excludes.length > 0) return true;
+  }
+  return false;
+}
+
 function check(ctx, req, attachments) {
   const config = ctx.config || {};
-  const rules = compileRules(config);
-  const comboRules = compileComboRules(config);
+  const compiled = getCompiledConfig(config);
+  const rules = compiled.rules;
+  const comboRules = compiled.comboRules;
   if (rules.length === 0 && comboRules.length === 0 && !hasKeywords(config)) return { action: "continue" };
   const normalize = shouldNormalize(config);
-  const computeLowered = needsLoweredVariants(rules, comboRules);
+  const computeLowered = compiled.computeLowered;
+  const hasTools = requestHasToolDeclarations(req.body, ctx);
   const bodyPrepared = prepareEntries(collectScopedTexts(req.body, ctx.format), normalize, computeLowered);
-  let ruleId = firstMatchPrepared(config, rules, comboRules, bodyPrepared, normalize);
+
+  // Single rules have no excludeSignal and can short-circuit immediately on body.
+  let ruleId = matchSingleRules(rules, bodyPrepared);
+  let attPrepared = null;
+  const loadAttachments = () => {
+    if (attPrepared === null) {
+      attPrepared = prepareEntries(attachmentEntries(req.body), normalize, computeLowered);
+    }
+    return attPrepared;
+  };
+
+  if (ruleId === "" && comboRules.length > 0) {
+    let comboHit = matchComboRules(comboRules, bodyPrepared, hasTools);
+    // If a combo with excludeSignal matched body, check same-scope document attachments
+    // (at BOTH ingress and egress) before finalizing so an attachment exemption is honored.
+    if (comboHit !== "" && comboRulesHaveExcludes(comboRules)) {
+      const att = loadAttachments();
+      if (att.length > 0) {
+        comboHit = matchComboRules(comboRules, bodyPrepared.concat(att), hasTools);
+      }
+    }
+    ruleId = comboHit;
+  }
+
+  if (ruleId === "") {
+    ruleId = matchKeywords(config, bodyPrepared, normalize);
+  }
+
   if (ruleId === "" && attachments) {
-    const attPrepared = prepareEntries(attachmentEntries(req.body), normalize, computeLowered);
-    if (attPrepared.length > 0) {
-      ruleId = matchSingleRules(rules, attPrepared);
+    const att = loadAttachments();
+    if (att.length > 0) {
+      ruleId = matchSingleRules(rules, att);
       if (ruleId === "" && comboRules.length > 0) {
-        ruleId = matchComboRules(comboRules, bodyPrepared.concat(attPrepared));
+        ruleId = matchComboRules(comboRules, bodyPrepared.concat(att), hasTools);
       }
       if (ruleId === "") {
-        ruleId = matchKeywords(config, attPrepared, normalize);
+        ruleId = matchKeywords(config, att, normalize);
       }
     }
   }
@@ -1162,19 +1303,23 @@ function replyHold(config, rules, comboRules) {
 export function reply(ctx, res) {
   const config = ctx.config || {};
   if (config.replies !== true) return { action: "pass" };
-  const rules = compileRules(config);
-  const comboRules = compileComboRules(config);
-  if (rules.length === 0 && comboRules.length === 0 && !hasKeywords(config)) return { action: "pass" };
+  const compiled = getCompiledConfig(config);
+  // Only rules/combos whose scope includes "assistant" (and without requireNoTools, since
+  // request tool presence is unknown in reply()) can ever match a reply. Omit ineligible
+  // rules from both matching and stream hold calculation so replies are not unnecessarily held.
+  const replyRules = compiled.rules.filter((r) => scopeMatches(r.scopes, "assistant"));
+  const replyCombos = compiled.comboRules.filter((c) => !c.requireNoTools && scopeMatches(c.scopes, "assistant"));
+  if (replyRules.length === 0 && replyCombos.length === 0 && !hasKeywords(config)) return { action: "pass" };
   const normalize = shouldNormalize(config);
-  const computeLowered = needsLoweredVariants(rules, comboRules);
+  const computeLowered = compiled.computeLowered;
   for (const output of res.outputs) {
     if (output.text === "") continue;
     const prepared = prepareEntries([{ text: output.text, scope: "assistant" }], normalize, computeLowered);
-    const ruleId = firstMatchPrepared(config, rules, comboRules, prepared, normalize);
+    const ruleId = firstMatchPrepared(config, replyRules, replyCombos, prepared, normalize, null);
     if (ruleId === "") continue;
     const result = { action: "stop", code: "request_filtered", findings: [{ rule: ruleId, count: 1 }] };
     if (config.message) result.message = config.message;
     return result;
   }
-  return { action: "continue", hold: res.stream ? replyHold(config, rules, comboRules) : 0 };
+  return { action: "continue", hold: res.stream ? replyHold(config, replyRules, replyCombos) : 0 };
 }

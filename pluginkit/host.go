@@ -81,6 +81,9 @@ type Host struct {
 	// ParamOverride runs utils.paramOverride; nil leaves the utility
 	// unavailable on this host.
 	ParamOverride ParamOverrideFunc
+	// KV backs utils.kv for optional cross-VM / cross-node shared caching and
+	// rate limiting; nil leaves utils.kv.available() false.
+	KV KVStore
 	// Debug receives the console output of plugins and other debug lines;
 	// nil discards them.
 	Debug func(ctx context.Context, format string, args ...any)
@@ -109,6 +112,14 @@ func Configure(host Host) {
 func SetParamOverrideFunc(fn ParamOverrideFunc) {
 	host := *hostConfig()
 	host.ParamOverride = fn
+	currentHost.Store(&host)
+}
+
+// SetKVStore sets the shared KVStore backing utils.kv and keeps the rest of
+// the host; nil disables utils.kv.
+func SetKVStore(store KVStore) {
+	host := *hostConfig()
+	host.KV = store
 	currentHost.Store(&host)
 }
 

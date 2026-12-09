@@ -20,6 +20,7 @@ var requestPluginHooks = map[string][]string{
 	"auto-reasoning":     {"request"},
 	"content-moderation": {"ingress", "reply"},
 	"image-compress":     {"outbound"},
+	"jev-moderation":     {"ingress"},
 	"param-override":     {"outbound"},
 	"request-filter":     {"ingress", "egress", "reply"},
 	"request-redact":     {"ingress", "egress", "reply"},
@@ -221,7 +222,7 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 			assert.Equal(t, hooks, plugin.TransformHooks())
 			// A request may skip a failure only of the plugins whose work is
 			// an improvement, never of a policy or a configured override.
-			assert.Equal(t, key == "auto-reasoning" || key == "image-compress", plugin.Meta.Optional)
+			assert.Equal(t, key == "auto-reasoning" || key == "image-compress" || key == "jev-moderation", plugin.Meta.Optional)
 			assert.False(t, plugin.Engine.HasExport("buildSubmitRequest"))
 			assert.Empty(t, plugin.Meta.Relay)
 			assert.NotEmpty(t, plugin.Meta.NameI18n["zh"])

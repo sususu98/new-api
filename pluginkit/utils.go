@@ -64,6 +64,10 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 	if err != nil {
 		return err
 	}
+	kvTools, err := injectKVNamespace(runtime, r, currentCall)
+	if err != nil {
+		return err
+	}
 	utils, err := namespaceObject(r, map[string]moejs.Value{
 		"fetch": runtime.Function("fetch", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			call := currentCall()
@@ -115,6 +119,7 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 			return moejs.Bool(HasCapability(name)), nil
 		}),
 		"json": jsonTools,
+		"kv":   kvTools,
 		"unixNow": runtime.Function("unixNow", 0, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
 			return moejs.Int(now().Unix()), nil
 		}),

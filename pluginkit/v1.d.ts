@@ -10,6 +10,18 @@ export interface HostUtils {
   hasCapability(name: string): boolean;
   /** Returns a JSON value with independent, mutable JS objects and arrays. Limits are 4 MiB of encoded JSON, 32 levels below the root and 32,768 nodes. */
   json: {clone<T extends JSONValue>(value: T): MutableJSON<T>};
+  /** Optional host-backed shared KV (for example Redis across pooled VMs and cluster nodes), strictly isolated under the calling plugin's key.
+   * Keys and hash fields are 1..256 printable non-whitespace ASCII bytes; values are at most 16 KiB; TTLs must be positive integer seconds (clamped to [1, 2592000], <= 0 fails safe);
+   * hashes hold at most 64 fields; each hook call allows up to 24 KV ops with a 50 ms per-op timeout. All methods fail safe (null/false) on error or unavailability. */
+  kv?: {
+    available(): boolean;
+    get(key: string): string | null;
+    set(key: string, value: string, ttlSeconds: number): boolean;
+    incrWindow(key: string, windowSeconds: number): number | null;
+    hSetMax(key: string, field: string, score: number, ttlSeconds: number): Record<string, number> | null;
+    hGetAll(key: string): Record<string, number> | null;
+    del(key: string): boolean;
+  };
   unixNow(): number;
   uuid(): string;
   /** A string is its UTF-8 bytes, a buffer or view its bytes; each argument is at most 64 MiB. The encoding defaults to hex; bytes returns an ArrayBuffer. */
