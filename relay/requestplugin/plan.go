@@ -5,6 +5,7 @@ package requestplugin
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -109,6 +110,36 @@ type Plan struct {
 	ingressSteps  []relaycommon.RequestPluginStep
 	ingressRecord []relaycommon.RequestPluginRecord
 	ingressErr    *types.NewAPIError
+	// scanCache memoizes scanMedia across stages for identical bodies that
+	// contain inline media markers (e.g. ingress -> pass-through egress).
+	scanCache mediaScanCache
+}
+
+type mediaScanCache struct {
+	valid   bool
+	bodyLen int
+	bodySum [sha256.Size]byte
+	view    []byte
+	media   []inlineMedia
+}
+
+func (p *Plan) scanBodyMedia(body []byte) ([]byte, []inlineMedia) {
+	if !hasMediaMarker(body) {
+		return body, nil
+	}
+	sum := sha256.Sum256(body)
+	if p.scanCache.valid && p.scanCache.bodyLen == len(body) && p.scanCache.bodySum == sum {
+		return p.scanCache.view, p.scanCache.media
+	}
+	view, media := scanMedia(body)
+	p.scanCache = mediaScanCache{
+		valid:   true,
+		bodyLen: len(body),
+		bodySum: sum,
+		view:    view,
+		media:   media,
+	}
+	return view, media
 }
 
 // NewPlan takes the plan of a new request: nil when no enabled instance has
@@ -362,6 +393,9 @@ type Outcome struct {
 // rejection or failure of an instance whose plugin is not optional.
 func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 	outcome := Outcome{Body: call.Body, Headers: call.Headers}
+	var stageScanned bool
+	var stageView []byte
+	var stageMedia []inlineMedia
 	for _, instance := range p.scope(call.Stage, call.Group, call.Model, call.channelType(), call.Bound) {
 		if call.Stage == StageIngress {
 			if call.Late && p.ingressRan[instance.ID] {
@@ -395,7 +429,15 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 			continue
 		}
 		started := time.Now()
-		next, class, err := p.runInstance(ctx, call, instance, plugin, outcome.Body, outcome.Headers)
+		view, media := outcome.Body, []inlineMedia(nil)
+		if call.form == nil {
+			if !stageScanned {
+				stageView, stageMedia = p.scanBodyMedia(outcome.Body)
+				stageScanned = true
+			}
+			view, media = stageView, stageMedia
+		}
+		next, class, err := p.runInstance(ctx, call, instance, plugin, outcome.Body, view, media, outcome.Headers)
 		step.DurationMS = time.Since(started).Milliseconds()
 		for _, finding := range next.findings {
 			step.Findings = append(step.Findings, relaycommon.RequestPluginFinding{Rule: finding.Rule, Category: finding.Category, Count: finding.Count})
@@ -446,6 +488,9 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 		if recorded(next.record) {
 			outcome.Record = append(outcome.Record, next.record)
 		}
+		if next.bodyChanged {
+			stageScanned = false
+		}
 		outcome.Body = next.body
 		outcome.Headers = append(outcome.Headers, next.headers...)
 		if next.reasoning != nil {
@@ -458,23 +503,20 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 // change is what one instance asked for, checked and ready to commit, with
 // its public record.
 type change struct {
-	body      []byte
-	headers   []requestpatch.Effect
-	reasoning *requestpatch.Effect
-	effects   int
-	findings  []jsplugin.TransformFinding
-	reject    *jsplugin.TransformResult
-	respond   *jsplugin.TransformResult
-	record    relaycommon.RequestPluginRecord
+	body        []byte
+	bodyChanged bool
+	headers     []requestpatch.Effect
+	reasoning   *requestpatch.Effect
+	effects     int
+	findings    []jsplugin.TransformFinding
+	reject      *jsplugin.TransformResult
+	respond     *jsplugin.TransformResult
+	record      relaycommon.RequestPluginRecord
 }
 
 // runInstance calls one instance on body and checks its effects. The error
 // class names the failure for the audit.
-func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plugin_setting.Instance, plugin *jsplugin.LoadedPlugin, body []byte, headers []requestpatch.Effect) (change, string, error) {
-	view, media := body, []inlineMedia(nil)
-	if call.form == nil {
-		view, media = scanMedia(body)
-	}
+func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plugin_setting.Instance, plugin *jsplugin.LoadedPlugin, body []byte, view []byte, media []inlineMedia, headers []requestpatch.Effect) (change, string, error) {
 	request := jsplugin.TransformRequest{Body: view, Summary: call.Summary, Form: call.form != nil}
 	if call.Stage == StageOutbound || call.Stage == StageEgress {
 		request.Headers = queuedHeaders(headers)
@@ -554,6 +596,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	var mediaOps []requestpatch.Operation
 	var rewritten []int
 	var patches []requestpatch.Effect
+	mutatesBody := false
 	refused := false
 	for index := 0; index < len(effects); index++ {
 		effect := effects[index]
@@ -615,6 +658,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 				}
 			}
 			patches = append(patches, effect)
+			mutatesBody = true
 		case requestpatch.EffectHeaderPatch:
 			patches = append(patches, effect)
 			next.headers = append(next.headers, effect)
@@ -627,6 +671,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	// saw.
 	if len(mediaOps) > 0 {
 		patches = append([]requestpatch.Effect{{Type: requestpatch.EffectJSONPatch, Ops: mediaOps}}, patches...)
+		mutatesBody = true
 	}
 	if len(patches) == 0 {
 		return next, "", nil
@@ -634,6 +679,7 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	if next.body, _, err = requestpatch.Apply(body, nil, patches, relaycommon.IsRequestPluginProtectedHeader); err != nil {
 		return change{}, errorInvalidEffect, err
 	}
+	next.bodyChanged = mutatesBody
 	if call.form != nil {
 		if err = call.form.check(body, next.body); err != nil {
 			return change{}, errorInvalidEffect, err

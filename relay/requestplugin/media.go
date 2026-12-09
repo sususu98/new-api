@@ -82,10 +82,22 @@ func (m inlineMedia) dimensions() (int, int) {
 	return config.Width, config.Height
 }
 
+// hasMediaMarker reports whether body may contain an inline media payload
+// that scanMedia would extract. Requests without any marker take the O(n)
+// fast path without parsing JSON or hashing for scan-cache lookup.
+func hasMediaMarker(body []byte) bool {
+	return bytes.Contains(body, []byte("base64")) ||
+		bytes.Contains(body, []byte("nlineData")) ||
+		bytes.Contains(body, []byte("nline_data")) ||
+		bytes.Contains(body, []byte("input_audio")) ||
+		bytes.Contains(body, []byte("mime_type")) ||
+		bytes.Contains(body, []byte("mimeType"))
+}
+
 // scanMedia finds the inline media of a JSON body and returns the body with
 // each media string replaced by "[media:N]", the view a stage hook reads.
 func scanMedia(body []byte) ([]byte, []inlineMedia) {
-	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) && !bytes.Contains(body, []byte("mime_type")) && !bytes.Contains(body, []byte("mimeType")) {
+	if !hasMediaMarker(body) {
 		return body, nil
 	}
 	var view bytes.Buffer

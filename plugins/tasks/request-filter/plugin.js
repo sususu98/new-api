@@ -6,7 +6,7 @@ export const meta = {
     en: "Rejects requests whose text matches a keyword, regular expression, or multi-signal combination rule",
     zh: "拒绝文本命中关键词、正则表达式或多信号组合规则的请求",
   },
-  version: "1.2.0",
+  version: "1.3.0",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -235,6 +235,15 @@ export const meta = {
           zh: "同时中止命中规则的模型回复",
         },
         default: false,
+      },
+      checkEgress: {
+        type: "boolean",
+        title: { en: "Check egress body", zh: "检查出站请求体" },
+        description: {
+          en: "Also re-scan the final upstream body at egress (useful when channel parameter overrides or outbound plugins inject text)",
+          zh: "在出站阶段再次扫描最终上游请求体（渠道参数覆盖或出站插件会注入文本时建议开启；无出站改写时关闭可省去重复扫描开销）",
+        },
+        default: true,
       },
     },
   },
@@ -897,6 +906,321 @@ function scopeMatches(ruleScopes, entryScope) {
   return ruleScopes.includes(entryScope);
 }
 
+function scopeKeyOf(scopes) {
+  if (!scopes) return "*";
+  if (scopes.length === 1) return scopes[0];
+  return scopes.slice().sort().join("|");
+}
+
+// Required-literal prefilter extractor for JS RegExp sources.
+// Returns a small set of non-empty literal substrings (<= MAX_PREFILTER_LITERALS,
+// each >= 2 chars) such that EVERY string matching the regex MUST contain at least
+// one literal in the set (case-insensitively when !caseSensitive). Returns null
+// whenever a sound small set cannot be guaranteed (e.g., optional/wildcard-only
+// branch, inline flag modifier, or > MAX_PREFILTER_LITERALS alternatives).
+// Because every prefilter hit is still verified by running the real RegExp per
+// entry, this guarantees zero false negatives AND zero false positives while
+// turning backtracking/alternation regexes into SIMD substring scans.
+const MAX_PREFILTER_LITERALS = 6;
+const MIN_PREFILTER_LITERAL_LEN = 2;
+const AC_PREFILTER_MIN_LITERALS = 8;
+const AC_PREFILTER_MAX_LITERALS = 2048;
+const AC_PREFILTER_MATCH_LIMIT = 256;
+
+// isSafeCaseInsensitiveRegexChar returns true ONLY for characters whose
+// ECMAScript non-/u RegExp /i case folding is provably 1:1 bijective and
+// identical to JS String.prototype.toLowerCase() (ASCII, standard Cyrillic
+// А-Я/а-я/Ё/ё, and strictly caseless CJK/Kana/Hangul blocks). Characters with
+// multi-target or asymmetric folding (e.g. Greek ς/σ/Σ, Turkish İ/ı, German ß)
+// return false so the regex is never skipped by a lowercase prefilter.
+function isSafeCaseInsensitiveRegexChar(ch) {
+  const code = ch.charCodeAt(0);
+  if (code <= 0x7f) return true;
+  if ((code >= 0x0410 && code <= 0x044f) || code === 0x0401 || code === 0x0451) return true;
+  if ((code >= 0x3000 && code <= 0x9fff) || (code >= 0xac00 && code <= 0xd7af)) return true;
+  return false;
+}
+
+function isSimpleRegexEscape(ch) {
+  return (
+    ch === "." || ch === "-" || ch === "_" || ch === "/" || ch === "\\" ||
+    ch === "[" || ch === "]" || ch === "(" || ch === ")" || ch === "{" || ch === "}" ||
+    ch === "+" || ch === "*" || ch === "?" || ch === "^" || ch === "$" || ch === "|" ||
+    ch === "'" || ch === '"' || ch === ":" || ch === ";" || ch === "," || ch === "!" ||
+    ch === "@" || ch === "#" || ch === "%" || ch === "&" || ch === "=" || ch === "<" || ch === ">"
+  );
+}
+
+function readQuantifier(source, pos) {
+  if (pos >= source.length) return { end: pos, optional: false };
+  const ch = source[pos];
+  if (ch === "?" || ch === "*") {
+    let end = pos + 1;
+    if (end < source.length && source[end] === "?") end++;
+    return { end: end, optional: true };
+  }
+  if (ch === "+") {
+    let end = pos + 1;
+    if (end < source.length && source[end] === "?") end++;
+    return { end: end, optional: false };
+  }
+  if (ch === "{") {
+    let j = pos + 1;
+    let digits = "";
+    while (j < source.length && source[j] >= "0" && source[j] <= "9") {
+      digits += source[j];
+      j++;
+    }
+    if (digits.length > 0) {
+      if (j < source.length && source[j] === ",") {
+        j++;
+        while (j < source.length && source[j] >= "0" && source[j] <= "9") j++;
+      }
+      if (j < source.length && source[j] === "}") {
+        let end = j + 1;
+        if (end < source.length && source[end] === "?") end++;
+        return { end: end, optional: parseInt(digits, 10) === 0 };
+      }
+    }
+  }
+  return { end: pos, optional: false };
+}
+
+function normalizeLiteralSet(set, caseSensitive) {
+  if (!set || set.length === 0) return null;
+  const dedup = [];
+  for (let i = 0; i < set.length; i++) {
+    const raw = caseSensitive ? set[i] : set[i].toLowerCase();
+    if (raw.length < MIN_PREFILTER_LITERAL_LEN) return null;
+    if (!dedup.includes(raw)) dedup.push(raw);
+  }
+  // Drop redundant longer literals that already contain a shorter one in the set.
+  const pruned = dedup.filter((a) => !dedup.some((b) => b.length < a.length && a.includes(b)));
+  if (pruned.length === 0 || pruned.length > MAX_PREFILTER_LITERALS) return null;
+  return pruned;
+}
+
+function scoreLiteralSet(set) {
+  // Prefer fewer literals first, then longer minimum literal length.
+  let minLen = Infinity;
+  for (let i = 0; i < set.length; i++) {
+    if (set[i].length < minLen) minLen = set[i].length;
+  }
+  return (MAX_PREFILTER_LITERALS + 1 - set.length) * 1000 + Math.min(minLen, 500);
+}
+
+function parseRegexRequiredLiterals(source, start, end, caseSensitive, depth) {
+  if (depth > 8) return null;
+  // Split [start, end) into top-level alternation branches.
+  const branches = [];
+  let cur = start;
+  let paren = 0;
+  let inClass = false;
+  for (let i = start; i < end; i++) {
+    const ch = source[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      paren++;
+    } else if (ch === ")") {
+      paren--;
+      if (paren < 0) return null;
+    } else if (ch === "|" && paren === 0) {
+      branches.push([cur, i]);
+      cur = i + 1;
+    }
+  }
+  if (inClass || paren !== 0) return null;
+  branches.push([cur, end]);
+
+  let unionSet = [];
+  for (let b = 0; b < branches.length; b++) {
+    const bSet = parseBranchRequiredLiterals(source, branches[b][0], branches[b][1], caseSensitive, depth);
+    if (!bSet) return null;
+    for (let k = 0; k < bSet.length; k++) unionSet.push(bSet[k]);
+    unionSet = normalizeLiteralSet(unionSet, caseSensitive);
+    if (!unionSet) return null;
+  }
+  return unionSet;
+}
+
+function parseBranchRequiredLiterals(source, start, end, caseSensitive, depth) {
+  let best = null;
+  let bestScore = -1;
+  let litRun = "";
+  const consider = (candidate) => {
+    const norm = normalizeLiteralSet(candidate, caseSensitive);
+    if (!norm) return;
+    const sc = scoreLiteralSet(norm);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = norm;
+    }
+  };
+  const flushLit = () => {
+    if (litRun.length >= MIN_PREFILTER_LITERAL_LEN) consider([litRun]);
+    litRun = "";
+  };
+
+  let i = start;
+  while (i < end) {
+    const ch = source[i];
+    if (ch === "[") {
+      flushLit();
+      i++;
+      while (i < end) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === "]") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      const q = readQuantifier(source, i);
+      i = q.end;
+      continue;
+    }
+    if (ch === "(") {
+      flushLit();
+      // Find matching closing paren.
+      let pDepth = 1;
+      let j = i + 1;
+      let inC = false;
+      while (j < end && pDepth > 0) {
+        const c = source[j];
+        if (c === "\\") {
+          j += 2;
+          continue;
+        }
+        if (inC) {
+          if (c === "]") inC = false;
+        } else if (c === "[") {
+          inC = true;
+        } else if (c === "(") {
+          pDepth++;
+        } else if (c === ")") {
+          pDepth--;
+        }
+        j++;
+      }
+      if (pDepth !== 0) return null;
+      const closeIdx = j - 1;
+      const q = readQuantifier(source, j);
+      if (!q.optional) {
+        let innerStart = i + 1;
+        let analyzable = true;
+        if (source[innerStart] === "?") {
+          if (source[innerStart + 1] === ":") {
+            innerStart += 2;
+          } else if (source[innerStart + 1] === "<" && source[innerStart + 2] !== "=" && source[innerStart + 2] !== "!") {
+            const nameEnd = source.indexOf(">", innerStart + 2);
+            if (nameEnd > innerStart + 2 && nameEnd < closeIdx) {
+              innerStart = nameEnd + 1;
+            } else {
+              analyzable = false;
+            }
+          } else {
+            // Lookahead, lookbehind, or inline flag modifier: skip conservatively.
+            analyzable = false;
+          }
+        }
+        if (analyzable && innerStart < closeIdx) {
+          const innerSet = parseRegexRequiredLiterals(source, innerStart, closeIdx, caseSensitive, depth + 1);
+          if (innerSet) consider(innerSet);
+        }
+      }
+      i = q.end;
+      continue;
+    }
+    if (ch === "^" || ch === "$" || ch === ".") {
+      flushLit();
+      const q = readQuantifier(source, i + 1);
+      i = q.end;
+      continue;
+    }
+    let litChar = null;
+    let nextPos = i + 1;
+    if (ch === "\\") {
+      if (i + 1 >= end) return null;
+      const esc = source[i + 1];
+      nextPos = i + 2;
+      if (isSimpleRegexEscape(esc)) {
+        litChar = esc;
+      } else if (esc === "t") {
+        litChar = "\t";
+      } else if (esc === "n") {
+        litChar = "\n";
+      } else if (esc === "r") {
+        litChar = "\r";
+      } else if (esc === "f") {
+        litChar = "\f";
+      } else if (esc === "v") {
+        litChar = "\v";
+      } else if (esc === "s" || esc === "S" || esc === "d" || esc === "D" || esc === "w" || esc === "W" || esc === "b" || esc === "B") {
+        litChar = null;
+      } else if (esc === "x") {
+        if (nextPos + 2 > end || !/^[0-9a-fA-F]{2}$/.test(source.slice(nextPos, nextPos + 2))) return null;
+        nextPos += 2;
+      } else if (esc === "u") {
+        if (nextPos < end && source[nextPos] === "{") {
+          const closeBrace = source.indexOf("}", nextPos + 1);
+          if (closeBrace === -1 || closeBrace >= end) return null;
+          nextPos = closeBrace + 1;
+        } else {
+          if (nextPos + 4 > end || !/^[0-9a-fA-F]{4}$/.test(source.slice(nextPos, nextPos + 4))) return null;
+          nextPos += 4;
+        }
+      } else if (esc === "p" || esc === "P") {
+        if (nextPos >= end || source[nextPos] !== "{") return null;
+        const closeBrace = source.indexOf("}", nextPos + 1);
+        if (closeBrace === -1 || closeBrace >= end) return null;
+        nextPos = closeBrace + 1;
+      } else if (esc === "k") {
+        if (nextPos >= end || source[nextPos] !== "<") return null;
+        const closeAngle = source.indexOf(">", nextPos + 1);
+        if (closeAngle === -1 || closeAngle >= end) return null;
+        nextPos = closeAngle + 1;
+      } else {
+        // Unrecognized escape (e.g. backreference \1, \cX, octal): bail out safely.
+        return null;
+      }
+    } else {
+      litChar = ch;
+    }
+    const q = readQuantifier(source, nextPos);
+    if (litChar !== null && !q.optional && (caseSensitive || isSafeCaseInsensitiveRegexChar(litChar))) {
+      litRun += litChar;
+      // A repeating quantifier (+, {1,}, {2,5}) can insert extra copies of litChar
+      // before the next token, so never merge subsequent literals across it.
+      if (q.end > nextPos) {
+        flushLit();
+      }
+    } else {
+      flushLit();
+    }
+    i = q.end;
+  }
+  flushLit();
+  return best;
+}
+
+function extractRequiredLiteralSet(source, caseSensitive) {
+  return parseRegexRequiredLiterals(source, 0, source.length, caseSensitive, 0);
+}
+
 // Go-style patterns often start with (?i); JavaScript takes it as a flag.
 function compileMatcher(pattern, type, caseSensitive, label) {
   if (type !== "regex") {
@@ -911,8 +1235,15 @@ function compileMatcher(pattern, type, caseSensitive, label) {
     source = source.slice(4);
     insensitive = true;
   }
+  const flags = insensitive ? "i" : "";
   try {
-    return { regex: new RegExp(source, insensitive ? "i" : "") };
+    const regex = new RegExp(source, flags);
+    const reqLiterals = extractRequiredLiteralSet(source, !insensitive);
+    return {
+      regex: regex,
+      caseSensitive: !insensitive,
+      reqLiterals: reqLiterals,
+    };
   } catch (error) {
     throw new Error(label + " has an invalid regular expression");
   }
@@ -922,6 +1253,7 @@ function compileRule(rule, id) {
   const matcher = compileMatcher(rule.pattern, rule.type, rule.caseSensitive === true, 'Rule "' + id + '"');
   matcher.id = id;
   matcher.scopes = normalizeScopes(rule.scope, true);
+  matcher.scopeKey = scopeKeyOf(matcher.scopes);
   return matcher;
 }
 
@@ -973,9 +1305,11 @@ function compileComboRules(config) {
     }
     const excludeGrp = compileSignalGroup(combo.excludeSignal, 1, gType, gCase, 'Combo rule "' + id + '" excludeSignal');
     if (groups.length > 0) {
+      const scopes = normalizeScopes(combo.scope, false);
       compiled.push({
         id: id,
-        scopes: normalizeScopes(combo.scope, false),
+        scopes: scopes,
+        scopeKey: scopeKeyOf(scopes),
         groups: groups,
         excludes: excludeGrp ? excludeGrp.matchers : null,
         requireNoTools: combo.requireNoTools === true,
@@ -994,7 +1328,15 @@ function getCompiledConfig(config) {
   const rulesRaw = config.rules || [];
   const combosRaw = config.comboRules || [];
   if (rulesRaw.length === 0 && combosRaw.length === 0) {
-    return { rules: [], comboRules: [], computeLowered: false };
+    return {
+      rules: [],
+      comboRules: [],
+      literalBuckets: null,
+      replyRules: [],
+      replyCombos: [],
+      replyLiteralBuckets: null,
+      computeLowered: false,
+    };
   }
   const cacheKey = JSON.stringify([rulesRaw, combosRaw]);
   const cached = compiledConfigCache.get(cacheKey);
@@ -1005,9 +1347,15 @@ function getCompiledConfig(config) {
   }
   const rules = compileRules(config);
   const comboRules = compileComboRules(config);
+  const replyRules = rules.filter((r) => scopeMatches(r.scopes, "assistant"));
+  const replyCombos = comboRules.filter((c) => !c.requireNoTools && scopeMatches(c.scopes, "assistant"));
   const entry = {
     rules: rules,
     comboRules: comboRules,
+    literalBuckets: buildLiteralBuckets(rules, comboRules),
+    replyRules: replyRules,
+    replyCombos: replyCombos,
+    replyLiteralBuckets: buildLiteralBuckets(replyRules, replyCombos),
     computeLowered: needsLoweredVariants(rules, comboRules),
   };
   if (compiledConfigCache.size >= COMPILED_CONFIG_CACHE_MAX) {
@@ -1093,7 +1441,171 @@ function prepareEntries(entries, normalize, computeLowered) {
   return prepared;
 }
 
-function comboMatches(combo, prepared, hasTools) {
+// buildLiteralBuckets collects all required prefilter literals grouped by
+// (scopeKey, caseSensitive) so makeScopeIndex can scan large rulebooks in ONE
+// native Go Aho-Corasick pass via utils.matchLiterals instead of N separate scans.
+function buildLiteralBuckets(rules, comboRules) {
+  const buckets = Object.create(null);
+  const addMatcher = (matcher, scopeKey) => {
+    const cs = matcher.caseSensitive === true;
+    const lits = matcher.regex ? matcher.reqLiterals : matcher.keyword ? [matcher.keyword] : null;
+    if (!lits || lits.length === 0) return;
+    const bKey = scopeKey + (cs ? "\u00001" : "\u00000");
+    let bucket = buckets[bKey];
+    if (!bucket) {
+      bucket = { list: [], set: new Set(), bytes: 0, overflow: false };
+      buckets[bKey] = bucket;
+    }
+    if (bucket.overflow) return;
+    for (let i = 0; i < lits.length; i++) {
+      const lit = lits[i];
+      if (!lit || bucket.set.has(lit)) continue;
+      if (bucket.list.length >= AC_PREFILTER_MAX_LITERALS || bucket.bytes + lit.length * 3 > 250000) {
+        bucket.overflow = true;
+        return;
+      }
+      bucket.set.add(lit);
+      bucket.list.push(lit);
+      bucket.bytes += lit.length * 3;
+    }
+  };
+  for (let i = 0; i < rules.length; i++) {
+    addMatcher(rules[i], rules[i].scopeKey);
+  }
+  for (let i = 0; i < comboRules.length; i++) {
+    const combo = comboRules[i];
+    for (let g = 0; g < combo.groups.length; g++) {
+      const matchers = combo.groups[g].matchers;
+      for (let m = 0; m < matchers.length; m++) {
+        addMatcher(matchers[m], combo.scopeKey);
+      }
+    }
+    if (combo.excludes) {
+      for (let e = 0; e < combo.excludes.length; e++) {
+        addMatcher(combo.excludes[e], combo.scopeKey);
+      }
+    }
+  }
+  const out = Object.create(null);
+  for (const k in buckets) {
+    const b = buckets[k];
+    if (!b.overflow && b.list.length >= AC_PREFILTER_MIN_LITERALS) {
+      out[k] = b.list;
+    }
+  }
+  return out;
+}
+
+// makeScopeIndex lazily caches concatenated scope text and single-pass
+// Aho-Corasick literal hits per (scopeKey, caseSensitive) bucket.
+function makeScopeIndex(prepared, literalBuckets) {
+  const byScope = Object.create(null);
+  for (let i = 0; i < prepared.length; i++) {
+    const entry = prepared[i];
+    let list = byScope[entry.scope];
+    if (!list) {
+      list = [];
+      byScope[entry.scope] = list;
+    }
+    for (let v = 0; v < entry.variants.length; v++) {
+      list.push(entry.variants[v]);
+    }
+  }
+  const rawCache = Object.create(null);
+  const lowCache = Object.create(null);
+  const acCache = Object.create(null);
+  const hasNativeMatchLiterals = typeof utils !== "undefined" && typeof utils.matchLiterals === "function";
+
+  const getRaw = (scopes, scopeKey) => {
+    const key = scopeKey || "*";
+    if (key in rawCache) return rawCache[key];
+    const parts = [];
+    if (!scopes) {
+      for (const s in byScope) {
+        if (byScope[s].length > 0) parts.push(byScope[s].join("\n"));
+      }
+    } else {
+      for (let i = 0; i < scopes.length; i++) {
+        const list = byScope[scopes[i]];
+        if (list && list.length > 0) parts.push(list.join("\n"));
+      }
+    }
+    const text = parts.join("\n");
+    rawCache[key] = text;
+    return text;
+  };
+
+  const getText = (scopes, scopeKey, caseSensitive) => {
+    if (caseSensitive) return getRaw(scopes, scopeKey);
+    const key = scopeKey || "*";
+    if (key in lowCache) return lowCache[key];
+    const raw = getRaw(scopes, scopeKey);
+    const low = raw === "" ? "" : raw.toLowerCase();
+    lowCache[key] = low;
+    return low;
+  };
+
+  const getACSet = (scopes, scopeKey, caseSensitive) => {
+    if (!hasNativeMatchLiterals || !literalBuckets) return null;
+    const bKey = (scopeKey || "*") + (caseSensitive ? "\u00001" : "\u00000");
+    if (bKey in acCache) return acCache[bKey];
+    const bucketLits = literalBuckets[bKey];
+    if (!bucketLits) {
+      acCache[bKey] = null;
+      return null;
+    }
+    // For case-insensitive buckets, scan the JS-lowercased scope text with
+    // caseSensitive: true so Go's strings.ToLower never diverges from JS's
+    // String.prototype.toLowerCase() (e.g. Turkish İ -> "i\u0307" vs "i").
+    const scanText = getText(scopes, scopeKey, caseSensitive);
+    if (scanText === "") {
+      const empty = new Set();
+      acCache[bKey] = empty;
+      return empty;
+    }
+    const found = utils.matchLiterals(bucketLits, scanText, { caseSensitive: true });
+    // If the host hit its match cap, fall back to direct substring checks so
+    // no literal past the cap can ever be missed.
+    if (found.length >= AC_PREFILTER_MATCH_LIMIT) {
+      acCache[bKey] = null;
+      return null;
+    }
+    const hitSet = new Set(found);
+    acCache[bKey] = hitSet;
+    return hitSet;
+  };
+
+  return {
+    hasAnyLiteral: function (lits, scopes, scopeKey, caseSensitive) {
+      const acSet = getACSet(scopes, scopeKey, caseSensitive);
+      if (acSet !== null) {
+        if (acSet.size === 0) return false;
+        for (let i = 0; i < lits.length; i++) {
+          if (acSet.has(lits[i])) return true;
+        }
+        return false;
+      }
+      const text = getText(scopes, scopeKey, caseSensitive);
+      if (text === "") return false;
+      for (let i = 0; i < lits.length; i++) {
+        if (text.includes(lits[i])) return true;
+      }
+      return false;
+    },
+  };
+}
+
+function matcherPassesPrefilter(matcher, scopes, scopeKey, scopeIndex) {
+  if (!scopeIndex) return true;
+  if (matcher.regex) {
+    const lits = matcher.reqLiterals;
+    if (!lits) return true;
+    return scopeIndex.hasAnyLiteral(lits, scopes, scopeKey, matcher.caseSensitive);
+  }
+  return scopeIndex.hasAnyLiteral([matcher.keyword], scopes, scopeKey, matcher.caseSensitive);
+}
+
+function comboMatches(combo, prepared, hasTools, getScopeText) {
   // requireNoTools requires positively confirmed absence of tool declarations
   // (hasTools === false). In hooks like reply where request tools are unknown
   // (hasTools === null), never assume toolless and never override ingress exemption.
@@ -1103,6 +1615,9 @@ function comboMatches(combo, prepared, hasTools) {
     let groupHits = 0;
     for (let m = 0; m < group.matchers.length; m++) {
       const matcher = group.matchers[m];
+      if (!matcherPassesPrefilter(matcher, combo.scopes, combo.scopeKey, getScopeText)) {
+        continue;
+      }
       let hit = false;
       for (let i = 0; i < prepared.length; i++) {
         if (!scopeMatches(combo.scopes, prepared[i].scope)) continue;
@@ -1121,6 +1636,9 @@ function comboMatches(combo, prepared, hasTools) {
   if (combo.excludes && combo.excludes.length > 0) {
     for (let e = 0; e < combo.excludes.length; e++) {
       const matcher = combo.excludes[e];
+      if (!matcherPassesPrefilter(matcher, combo.scopes, combo.scopeKey, getScopeText)) {
+        continue;
+      }
       for (let i = 0; i < prepared.length; i++) {
         if (!scopeMatches(combo.scopes, prepared[i].scope)) continue;
         if (matcherMatchesPrepared(matcher, prepared[i])) return false;
@@ -1140,9 +1658,13 @@ function shouldNormalize(config) {
   return config.normalizeObfuscation !== false;
 }
 
-function matchSingleRules(rules, prepared) {
+function matchSingleRules(rules, prepared, getScopeText) {
   if (rules.length === 0 || prepared.length === 0) return "";
-  for (const rule of rules) {
+  for (let r = 0; r < rules.length; r++) {
+    const rule = rules[r];
+    if (!matcherPassesPrefilter(rule, rule.scopes, rule.scopeKey, getScopeText)) {
+      continue;
+    }
     for (let i = 0; i < prepared.length; i++) {
       if (!scopeMatches(rule.scopes, prepared[i].scope)) continue;
       if (matcherMatchesPrepared(rule, prepared[i])) return rule.id;
@@ -1151,10 +1673,10 @@ function matchSingleRules(rules, prepared) {
   return "";
 }
 
-function matchComboRules(comboRules, prepared, hasTools) {
+function matchComboRules(comboRules, prepared, hasTools, getScopeText) {
   if (comboRules.length === 0 || prepared.length === 0) return "";
   for (const combo of comboRules) {
-    if (comboMatches(combo, prepared, hasTools)) return combo.id;
+    if (comboMatches(combo, prepared, hasTools, getScopeText)) return combo.id;
   }
   return "";
 }
@@ -1178,9 +1700,10 @@ function matchKeywords(config, prepared, normalize) {
   return "";
 }
 
-function firstMatchPrepared(config, rules, comboRules, prepared, normalize, hasTools) {
-  let ruleId = matchSingleRules(rules, prepared);
-  if (ruleId === "") ruleId = matchComboRules(comboRules, prepared, hasTools);
+function firstMatchPrepared(config, rules, comboRules, prepared, normalize, hasTools, literalBuckets) {
+  const scopeIndex = makeScopeIndex(prepared, literalBuckets);
+  let ruleId = matchSingleRules(rules, prepared, scopeIndex);
+  if (ruleId === "") ruleId = matchComboRules(comboRules, prepared, hasTools, scopeIndex);
   if (ruleId === "") ruleId = matchKeywords(config, prepared, normalize);
   return ruleId;
 }
@@ -1222,9 +1745,10 @@ function check(ctx, req, attachments) {
   const computeLowered = compiled.computeLowered;
   const hasTools = requestHasToolDeclarations(req.body, ctx);
   const bodyPrepared = prepareEntries(collectScopedTexts(req.body, ctx.format), normalize, computeLowered);
+  const bodyScopeIndex = makeScopeIndex(bodyPrepared, compiled.literalBuckets);
 
   // Single rules have no excludeSignal and can short-circuit immediately on body.
-  let ruleId = matchSingleRules(rules, bodyPrepared);
+  let ruleId = matchSingleRules(rules, bodyPrepared, bodyScopeIndex);
   let attPrepared = null;
   const loadAttachments = () => {
     if (attPrepared === null) {
@@ -1234,13 +1758,14 @@ function check(ctx, req, attachments) {
   };
 
   if (ruleId === "" && comboRules.length > 0) {
-    let comboHit = matchComboRules(comboRules, bodyPrepared, hasTools);
+    let comboHit = matchComboRules(comboRules, bodyPrepared, hasTools, bodyScopeIndex);
     // If a combo with excludeSignal matched body, check same-scope document attachments
     // (at BOTH ingress and egress) before finalizing so an attachment exemption is honored.
     if (comboHit !== "" && comboRulesHaveExcludes(comboRules)) {
       const att = loadAttachments();
       if (att.length > 0) {
-        comboHit = matchComboRules(comboRules, bodyPrepared.concat(att), hasTools);
+        const merged = bodyPrepared.concat(att);
+        comboHit = matchComboRules(comboRules, merged, hasTools, makeScopeIndex(merged, compiled.literalBuckets));
       }
     }
     ruleId = comboHit;
@@ -1253,9 +1778,10 @@ function check(ctx, req, attachments) {
   if (ruleId === "" && attachments) {
     const att = loadAttachments();
     if (att.length > 0) {
-      ruleId = matchSingleRules(rules, att);
+      ruleId = matchSingleRules(rules, att, makeScopeIndex(att, compiled.literalBuckets));
       if (ruleId === "" && comboRules.length > 0) {
-        ruleId = matchComboRules(comboRules, bodyPrepared.concat(att), hasTools);
+        const merged = bodyPrepared.concat(att);
+        ruleId = matchComboRules(comboRules, merged, hasTools, makeScopeIndex(merged, compiled.literalBuckets));
       }
       if (ruleId === "") {
         ruleId = matchKeywords(config, att, normalize);
@@ -1282,6 +1808,7 @@ export function ingress(ctx, req) {
 // The final body may carry text added after ingress, such as a channel's
 // parameter override. Attachments are as ingress read them.
 export function egress(ctx, req) {
+  if (ctx.config && ctx.config.checkEgress === false) return { action: "continue" };
   return check(ctx, req, false);
 }
 
@@ -1307,15 +1834,15 @@ export function reply(ctx, res) {
   // Only rules/combos whose scope includes "assistant" (and without requireNoTools, since
   // request tool presence is unknown in reply()) can ever match a reply. Omit ineligible
   // rules from both matching and stream hold calculation so replies are not unnecessarily held.
-  const replyRules = compiled.rules.filter((r) => scopeMatches(r.scopes, "assistant"));
-  const replyCombos = compiled.comboRules.filter((c) => !c.requireNoTools && scopeMatches(c.scopes, "assistant"));
+  const replyRules = compiled.replyRules;
+  const replyCombos = compiled.replyCombos;
   if (replyRules.length === 0 && replyCombos.length === 0 && !hasKeywords(config)) return { action: "pass" };
   const normalize = shouldNormalize(config);
   const computeLowered = compiled.computeLowered;
   for (const output of res.outputs) {
     if (output.text === "") continue;
     const prepared = prepareEntries([{ text: output.text, scope: "assistant" }], normalize, computeLowered);
-    const ruleId = firstMatchPrepared(config, replyRules, replyCombos, prepared, normalize, null);
+    const ruleId = firstMatchPrepared(config, replyRules, replyCombos, prepared, normalize, null, compiled.replyLiteralBuckets);
     if (ruleId === "") continue;
     const result = { action: "stop", code: "request_filtered", findings: [{ rule: ruleId, count: 1 }] };
     if (config.message) result.message = config.message;

@@ -159,3 +159,55 @@ export function ingress() { return {action: "continue"}; }`, Options{})
 	tctx := &TransformContext{Config: []byte(`{}`), keywordFields: plain.Meta.ConfigSchema.KeywordFields()}
 	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = plain.hookConfig(tctx) }))
 }
+
+func TestMatchLiterals(t *testing.T) {
+	const matchPlugin = `export const meta = {apiVersion: 1, key: "rp-match-lit", name: "MatchLit", version: "1.0.0", author: {name: "Test"}};
+export function ingress(ctx, req) {
+  const hits = utils.matchLiterals(req.body.literals, req.body.text, req.body.opts);
+  return {action: "continue", effects: [{type: "json.patch", ops: [{op: "add", path: "/hits", value: hits}]}]};
+}`
+	plugin, err := CompilePlugin(matchPlugin, Options{})
+	require.NoError(t, err)
+
+	run := func(body string) ([]string, error) {
+		res, callErr := plugin.CallTransform(context.Background(), TransformContext{
+			Stage: "ingress", Format: "openai", Path: "/v1/chat/completions", Model: "gpt-test", Config: json.RawMessage("{}"),
+		}, TransformRequest{Body: json.RawMessage(body)})
+		if callErr != nil {
+			return nil, callErr
+		}
+		val := gjson.GetBytes(res.Effects, "0.ops.0.value")
+		var out []string
+		for _, item := range val.Array() {
+			out = append(out, item.String())
+		}
+		return out, nil
+	}
+
+	// Case-insensitive default preserves original literal spelling and deduplicates.
+	hits, err := run(`{"literals":["alpha","Beta","gamma",""],"text":"hello BETA and ALPHA again"}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Beta", "alpha"}, hits)
+
+	// Case-sensitive mode respects exact case.
+	hits, err = run(`{"literals":["alpha","Beta"],"text":"hello BETA and alpha","opts":{"caseSensitive":true}}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alpha"}, hits)
+
+	// Empty text or empty literals returns empty slice.
+	hits, err = run(`{"literals":[],"text":"something"}`)
+	require.NoError(t, err)
+	assert.Empty(t, hits)
+
+	// Literals containing NUL bytes do not collide in the matcher cache.
+	hits, err = run(`{"literals":["a\u0000b","c"],"text":"a\u0000b"}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a\x00b"}, hits)
+	hits, err = run(`{"literals":["a","b\u0000c"],"text":"a\u0000b"}`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, hits)
+
+	// Invalid literals argument throws TypeError.
+	_, err = run(`{"literals":"not-an-array","text":"abc"}`)
+	require.Error(t, err)
+}

@@ -2002,4 +2002,76 @@ func TestRequestFilterObfuscationScopesAndCombos(t *testing.T) {
 		}, compactRefusal)
 		assert.Nil(t, resRefusalSysUser.Rejected)
 	})
+
+	t.Run("v1.3.0 checkEgress opt-out and required-literal prefilter soundness", func(t *testing.T) {
+		// 1. checkEgress defaults to true; setting checkEgress: false skips egress scanning.
+		defaultCfg := `{"rules":[{"id":"falcon","pattern":"project falcon"}]}`
+		optOutCfg := `{"rules":[{"id":"falcon","pattern":"project falcon"}],"checkEgress":false}`
+		egressBody := `{"model":"claude-test","system":"Project Falcon","messages":[{"role":"user","content":"hi"}]}`
+
+		resDefault := runRequestPlugin(t, "request-filter", "egress", defaultCfg, jsplugin.TransformRequest{Body: json.RawMessage(egressBody)})
+		assert.Equal(t, "reject", resDefault.Action)
+		assert.Equal(t, "falcon", resDefault.RuleID)
+
+		resOptOut := runRequestPlugin(t, "request-filter", "egress", optOutCfg, jsplugin.TransformRequest{Body: json.RawMessage(egressBody)})
+		assert.Equal(t, "continue", resOptOut.Action)
+
+		// Ingress still rejects when checkEgress is false.
+		resIngress := runRequestPlugin(t, "request-filter", "ingress", optOutCfg, jsplugin.TransformRequest{Body: json.RawMessage(egressBody)})
+		assert.Equal(t, "reject", resIngress.Action)
+
+		// 2. Soundness of required-literal prefilter across repeating quantifiers, hex/unicode escapes,
+		// optional characters, alternation with wildcard branches, and >= 8 rules (Aho-Corasick path).
+		var rules []map[string]any
+		for i := 0; i < 10; i++ {
+			rules = append(rules, map[string]any{
+				"id":      fmt.Sprintf("filler-%d", i),
+				"type":    "regex",
+				"scope":   "no_tools",
+				"pattern": fmt.Sprintf("(?i)unused_sentinel_alpha_%d\\s+beta_%d", i, i),
+			})
+		}
+		rules = append(rules,
+			map[string]any{"id": "quant-plus", "type": "regex", "scope": "no_tools", "pattern": "(?i)ba+c_token"},
+			map[string]any{"id": "quant-opt", "type": "regex", "scope": "no_tools", "pattern": "(?i)don'?t_cross_me"},
+			map[string]any{"id": "esc-unicode", "type": "regex", "scope": "no_tools", "pattern": "\\u200bsecret_zwsp"},
+			map[string]any{"id": "esc-hex", "type": "regex", "scope": "no_tools", "pattern": "\\x41_hex_marker"},
+			map[string]any{"id": "alt-group", "type": "regex", "scope": "no_tools", "pattern": "(?i)\\b(?:alpha|beta|gamma)\\s+(?:cock|dick|penis)\\b"},
+			map[string]any{"id": "case-sens", "type": "regex", "scope": "no_tools", "caseSensitive": true, "pattern": "EXACT_Case_Only"},
+			map[string]any{"id": "greek-sigma-re", "type": "regex", "scope": "no_tools", "pattern": "(?i)κόσμος"},
+			map[string]any{"id": "greek-alt-re", "type": "regex", "scope": "no_tools", "pattern": "(?i)never_hit_branch|λόγος"},
+			map[string]any{"id": "turkish-kw", "type": "keyword", "scope": "no_tools", "pattern": "İstanbul"},
+		)
+		cfg := map[string]any{"rules": rules, "normalizeObfuscation": false}
+
+		for _, tc := range []struct {
+			name   string
+			text   string
+			expect string
+		}{
+			{"repeating plus does not merge across b+", "prefix baaaac_token suffix", "quant-plus"},
+			{"optional apostrophe", "please dont_cross_me now", "quant-opt"},
+			{"unicode escape does not leak hex digits", "marker \u200bsecret_zwsp here", "esc-unicode"},
+			{"hex escape matches decoded char", "marker A_hex_marker here", "esc-hex"},
+			{"alternation with required tail group", "test beta dick end", "alt-group"},
+			{"case-sensitive exact match", "hit EXACT_Case_Only now", "case-sens"},
+			{"case-sensitive mismatch passes", "hit exact_case_only now", ""},
+			{"Greek final sigma case-insensitive regex matches uppercase", "hello ΚΌΣΜΟΣ world", "greek-sigma-re"},
+			{"Greek alternation branch disables prefilter for whole regex", "hello ΛΌΓΟΣ world", "greek-alt-re"},
+			{"Turkish dotted I keyword matches via JS-lowercased AC bucket", "trip to İstanbul today", "turkish-kw"},
+			{"clean coding prompt passes via AC fast-path", "func main() { fmt.Println(\"hello world\") }", ""},
+		} {
+			bodyBytes, err := common.Marshal(map[string]any{
+				"messages": []map[string]any{{"role": "user", "content": tc.text}},
+			})
+			require.NoError(t, err)
+			res := dryRunBuiltIn(t, "request-filter", cfg, string(bodyBytes))
+			if tc.expect == "" {
+				assert.Nil(t, res.Rejected, tc.name)
+			} else {
+				require.NotNil(t, res.Rejected, tc.name)
+				assert.Equal(t, tc.expect, res.Steps[0].RuleID, tc.name)
+			}
+		}
+	})
 }

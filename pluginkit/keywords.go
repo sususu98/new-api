@@ -2,6 +2,7 @@ package pluginkit
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -19,6 +20,14 @@ import (
 
 // maxKeywordMatches bounds the keywords one utils.keywords call returns.
 const maxKeywordMatches = 32
+
+// Limits for utils.matchLiterals (ad-hoc multi-literal Aho-Corasick scan).
+const (
+	maxLiteralMatches       = 256
+	maxLiteralPatterns      = 2048
+	maxLiteralPatternBytes  = 256 << 10
+	maxLiteralMatcherCaches = 128
+)
 
 // keywordSearchChunk is how many runes of text one automaton search reads at
 // least. A search keeps every match it finds, so text is searched a chunk at
@@ -119,6 +128,11 @@ func (m *keywordMatcher) find(text string, limit int) []string {
 	chunk := make([]rune, 0, max(keywordSearchChunk, 2*m.longest))
 	for rest := text; ; {
 		for len(chunk) < cap(chunk) && rest != "" {
+			if b := rest[0]; b < utf8.RuneSelf {
+				chunk = append(chunk, rune(b))
+				rest = rest[1:]
+				continue
+			}
 			char, size := utf8.DecodeRuneInString(rest)
 			chunk = append(chunk, char)
 			rest = rest[size:]
@@ -258,6 +272,140 @@ func (c *runtimeCall) keywords(r *moejs.Realm, fieldArgument, textArgument, opti
 	if list := instanceKeywordsOf(c.engine.key, c.transform).lists[field]; list != nil {
 		found = list.matcher(caseSensitive).find(text, maxKeywordMatches)
 	}
+	items := make([]moejs.Value, len(found))
+	for index, word := range found {
+		items[index] = moejs.String(word)
+	}
+	return r.FromGo(r.NewArrayFromSlice(items))
+}
+
+type literalMatcherKey struct {
+	caseSensitive bool
+	hash          [sha256.Size]byte
+}
+
+var (
+	literalMatcherCache      sync.Map
+	literalMatcherCacheCount atomic.Int64
+)
+
+func buildLiteralMatcher(words []string, caseSensitive bool) *keywordMatcher {
+	matcher := &keywordMatcher{}
+	keywords := make([][]rune, 0, len(words))
+	if !caseSensitive {
+		matcher.spelling = make(map[string]string, len(words))
+	}
+	for _, word := range words {
+		if word == "" {
+			continue
+		}
+		if !caseSensitive {
+			lowered := strings.ToLower(word)
+			if _, duplicate := matcher.spelling[lowered]; duplicate {
+				continue
+			}
+			matcher.spelling[lowered] = word
+			word = lowered
+		}
+		runes := []rune(word)
+		keywords = append(keywords, runes)
+		matcher.longest = max(matcher.longest, len(runes))
+	}
+	if len(keywords) > 0 {
+		machine := new(goahocorasick.Machine)
+		if machine.Build(keywords) == nil {
+			matcher.machine = machine
+		}
+	}
+	return matcher
+}
+
+func cachedLiteralMatcher(words []string, caseSensitive bool) *keywordMatcher {
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, w := range words {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(w)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(w))
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	key := literalMatcherKey{caseSensitive: caseSensitive, hash: sum}
+	if cached, ok := literalMatcherCache.Load(key); ok {
+		return cached.(*keywordMatcher)
+	}
+	matcher := buildLiteralMatcher(words, caseSensitive)
+	if _, loaded := literalMatcherCache.LoadOrStore(key, matcher); !loaded {
+		if literalMatcherCacheCount.Add(1) > maxLiteralMatcherCaches {
+			literalMatcherCache.Clear()
+			literalMatcherCache.Store(key, matcher)
+			literalMatcherCacheCount.Store(1)
+		}
+	}
+	return matcher
+}
+
+// matchLiterals is utils.matchLiterals(literals, text, {caseSensitive?}):
+// scans text in a single cached Aho-Corasick pass for all distinct strings in
+// literals, returning up to maxLiteralMatches unique matches.
+func (c *runtimeCall) matchLiterals(r *moejs.Realm, literalsArgument, textArgument, optionsArgument moejs.Value) (moejs.Value, error) {
+	if !literalsArgument.IsObject() {
+		return moejs.Undefined(), r.TypeError("utils.matchLiterals literals must be an array of strings")
+	}
+	exported, err := r.ToGoStrict(literalsArgument)
+	if err != nil {
+		return moejs.Undefined(), err
+	}
+	rawSlice, ok := exported.([]any)
+	if !ok {
+		return moejs.Undefined(), r.TypeError("utils.matchLiterals literals must be an array of strings")
+	}
+	if len(rawSlice) > maxLiteralPatterns {
+		return moejs.Undefined(), r.TypeError("utils.matchLiterals accepts at most %d literals", maxLiteralPatterns)
+	}
+	words := make([]string, 0, len(rawSlice))
+	seen := make(map[string]struct{}, len(rawSlice))
+	totalBytes := 0
+	for _, elem := range rawSlice {
+		s, ok := elem.(string)
+		if !ok {
+			return moejs.Undefined(), r.TypeError("utils.matchLiterals literals must be an array of strings")
+		}
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		totalBytes += len(s)
+		if totalBytes > maxLiteralPatternBytes {
+			return moejs.Undefined(), r.TypeError("utils.matchLiterals total literal size exceeds limit")
+		}
+		words = append(words, s)
+	}
+	text, err := stringValue(r, textArgument)
+	if err != nil {
+		return moejs.Undefined(), err
+	}
+	caseSensitive := false
+	if !optionsArgument.IsNullish() {
+		if !optionsArgument.IsObject() {
+			return moejs.Undefined(), r.TypeError("utils.matchLiterals options must be an object")
+		}
+		value, err := optionsArgument.AsObject().GetProp(r, r.KeyFromGoString("caseSensitive"))
+		if err != nil {
+			return moejs.Undefined(), err
+		}
+		if !value.IsUndefined() && !value.IsBool() {
+			return moejs.Undefined(), r.TypeError("utils.matchLiterals caseSensitive must be a boolean")
+		}
+		caseSensitive = value.IsTrue()
+	}
+	if len(words) == 0 || text == "" {
+		return r.FromGo(r.NewArrayFromSlice(nil))
+	}
+	found := cachedLiteralMatcher(words, caseSensitive).find(text, maxLiteralMatches)
 	items := make([]moejs.Value, len(found))
 	for index, word := range found {
 		items[index] = moejs.String(word)

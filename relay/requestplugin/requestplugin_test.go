@@ -2143,3 +2143,55 @@ func TestMasterSwitchOffKeepsRequestProcessing(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"gpt","messages":[],"patched":true}`, string(stored))
 }
+
+// Multiple instances in the same stage share one scanMedia pass when the body
+// is unchanged, cross-stage identical bodies reuse the memoized scan, and a
+// json.patch body edit invalidates the stage scan so subsequent instances see
+// the updated view.
+func TestScanMediaCacheReuseAndInvalidation(t *testing.T) {
+	const observerPlugin = `export const meta = {apiVersion: 1, key: "rp-observer", name: "Observer", version: "1.0.0", author: {name: "Test"}};
+export function ingress(ctx, req) {
+  return {action: "continue", effects: [{type: "json.patch", ops: [{op: "add", path: "/observed_rp3", value: {injected: req.body.injected || "", mediaCount: (req.media || []).length}}]}]};
+}`
+	setupPlugins(t, `[
+		{"id":"rp1","name":"RP1","plugin":"rp-stages","enabled":true,"global":true,"config":{}},
+		{"id":"rp2","name":"RP2","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[{"type":"json.patch","ops":[{"op":"add","path":"/injected","value":"yes"}]}]}}},
+		{"id":"rp3","name":"RP3","plugin":"rp-observer","enabled":true,"global":true,"config":{}}
+	]`)
+	observer, err := jsplugin.DefaultRegistry.Register(observerPlugin, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(observer.Meta.Key) })
+	plan := NewPlan()
+	require.NotNil(t, plan)
+
+	body := []byte(`{"model":"gpt","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}]}]}`)
+	view1, media1 := plan.scanBodyMedia(body)
+	require.Len(t, media1, 1)
+	assert.True(t, plan.scanCache.valid)
+
+	// Identical body hits scanCache and returns the cached view/media directly.
+	view2, media2 := plan.scanBodyMedia(append([]byte(nil), body...))
+	require.Len(t, media2, 1)
+	assert.Equal(t, view1, view2)
+
+	// Modified body produces a fresh scan without stale cache pollution.
+	modified := []byte(`{"model":"gpt","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}]}]}`)
+	view3, media3 := plan.scanBodyMedia(modified)
+	require.Len(t, media3, 1)
+	assert.NotEqual(t, string(view1), string(view3))
+
+	// Within Plan.Run, rp1 (no effects) shares its scan with rp2, while rp2's
+	// json.patch invalidates the stage scan so rp3 sees "/injected":"yes".
+	outcome := plan.Run(context.Background(), Call{
+		Stage:  StageIngress,
+		Format: string(types.RelayFormatOpenAI),
+		Path:   "/v1/chat/completions",
+		Model:  "gpt",
+		Body:   body,
+	})
+	require.Nil(t, outcome.Failed)
+	require.Nil(t, outcome.Rejected)
+	assert.Equal(t, "yes", gjson.GetBytes(outcome.Body, "injected").String())
+	assert.Equal(t, "yes", gjson.GetBytes(outcome.Body, "observed_rp3.injected").String())
+	assert.Equal(t, int64(1), gjson.GetBytes(outcome.Body, "observed_rp3.mediaCount").Int())
+}

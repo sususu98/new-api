@@ -52,6 +52,8 @@ export interface HostUtils {
   mediaText(ref: string, options?: {maxChars?: number}): {text: string; truncated: boolean} | {unchecked: MediaTextUnchecked} | null;
   /** Stage hooks, reply and report: the distinct keywords of the instance config property field (format "keywords") that text contains, as the list spells them, in the order they end in text, at most 32. Letter case is ignored unless caseSensitive is true. */
   keywords(field: string, text: string, options?: {caseSensitive?: boolean}): string[];
+  /** Hooks: scans text in a single cached Aho-Corasick pass for distinct strings in literals (at most 2048 literals / 256 KiB total), returning up to 256 distinct matches. Letter case is ignored unless caseSensitive is true. */
+  matchLiterals(literals: string[], text: string, options?: {caseSensitive?: boolean}): string[];
 }
 /** A file of the request. ref ("[media:N]") names inline media and form files, size is then its decoded size in bytes; a file the request names by file id, file URL or remote URL has none, and url holds its URL when the body gives one. path is its JSON Pointer in req.body, or the field name of a form file. rewritable marks a text file of the JSON body that media.text can rewrite. mime is "" when the request does not say. */
 export interface Attachment {ref?: string; kind: AttachmentKind; mime: string; size?: number; filename?: string; url?: string; path: string; rewritable?: true}
