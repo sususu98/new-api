@@ -211,3 +211,52 @@ export function ingress(ctx, req) {
 	_, err = run(`{"literals":"not-an-array","text":"abc"}`)
 	require.Error(t, err)
 }
+
+func TestByteACMatcherDFAAndNFAEquivalence(t *testing.T) {
+	words := []string{"ab", "b", "abc", "привет", "中文关键词", "istanbul"}
+	dfa := buildByteACMatcher(words, false)
+	require.NotNil(t, dfa.dfa, "small automaton should promote to flat DFA")
+
+	// Build a >maxDFACells automaton so the compact NFA fallback path is exercised.
+	bigWords := make([]string, 5000)
+	for i := range bigWords {
+		bigWords[i] = fmt.Sprintf("kw-%05d-中文-привет", i)
+	}
+	bigWords[0] = "привет"
+	bigWords[1] = "中文关键词"
+	bigWords[2] = "abc"
+	bigWords[3] = "ab"
+	bigWords[4] = "b"
+	nfaOnly := buildByteACMatcher(bigWords, false)
+	require.Nil(t, nfaOnly.dfa, "large automaton should use compact NFA fallback")
+	require.NotEmpty(t, nfaOnly.nodes)
+
+	for _, tc := range []struct {
+		name   string
+		text   string
+		expect []string
+	}{
+		{"overlapping suffixes in end order", "xABCy", []string{"ab", "b", "abc"}},
+		{"case-insensitive Cyrillic and CJK", "Тест ПРИВЕТ и 中文关键词!", []string{"привет", "中文关键词"}},
+		{"invalid UTF-8 bytes do not panic", "xyz\xff\xfeПРИВЕТ", []string{"привет"}},
+		{"clean miss returns nil", "ordinary coding text with 中文说明", nil},
+	} {
+		assert.Equal(t, tc.expect, dfa.find(tc.text, maxKeywordMatches), "DFA: "+tc.name)
+		assert.Equal(t, tc.expect, nfaOnly.find(tc.text, maxKeywordMatches), "NFA: "+tc.name)
+	}
+
+	// Clean miss allocates zero heap objects in both DFA and NFA paths.
+	clean := strings.Repeat("ordinary ASCII and 中文 coding text ", 200)
+	assert.Zero(t, testing.AllocsPerRun(20, func() { _ = dfa.find(clean, maxKeywordMatches) }))
+	assert.Zero(t, testing.AllocsPerRun(20, func() { _ = nfaOnly.find(clean, maxKeywordMatches) }))
+
+	// Case-insensitive search stops early at limit without scanning trailing megabytes.
+	limitWords := make([]string, 40)
+	for i := range limitWords {
+		limitWords[i] = fmt.Sprintf("tok%02d", i)
+	}
+	ciMatcher := buildByteACMatcher(limitWords, false)
+	hugeCI := strings.ToUpper(strings.Join(limitWords, " ")) + strings.Repeat(" ordinary text", 1<<17)
+	found := ciMatcher.find(hugeCI, maxKeywordMatches)
+	assert.Equal(t, limitWords[:maxKeywordMatches], found)
+}

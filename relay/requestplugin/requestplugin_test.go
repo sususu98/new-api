@@ -2195,3 +2195,30 @@ export function ingress(ctx, req) {
 	assert.Equal(t, "yes", gjson.GetBytes(outcome.Body, "observed_rp3.injected").String())
 	assert.Equal(t, int64(1), gjson.GetBytes(outcome.Body, "observed_rp3.mediaCount").Int())
 }
+
+// scanMedia subtree fast-paths must still detect input_audio (whose marker is
+// the parent key), unicode-escaped data URLs, and inlineData while preserving
+// non-media subtrees verbatim.
+func TestScanMediaFastPathsEdgeCases(t *testing.T) {
+	body := []byte(`{
+		"model": "gpt-4o",
+		"tools": [{"type": "function", "function": {"name": "read_file", "description": "Read a file safely"}}],
+		"messages": [
+			{"role": "user", "content": [
+				{"type": "text", "text": "普通中文文本\nwith escapes"},
+				{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+				{"type": "image_url", "image_url": {"url": "\u0064ata:image/png;base64,iVBORw0KGgo="}}
+			]}
+		],
+		"inlineData": {"mimeType": "image/jpeg", "data": "/9j/4AAQ"}
+	}`)
+	view, media := scanMedia(body)
+	require.Len(t, media, 3)
+	assert.Equal(t, "audio/wav", media[0].mime)
+	assert.Equal(t, "image/png", media[1].mime)
+	assert.Equal(t, "image/jpeg", media[2].mime)
+	assert.Equal(t, "[media:0]", gjson.GetBytes(view, "messages.0.content.1.input_audio.data").String())
+	assert.Equal(t, "[media:1]", gjson.GetBytes(view, "messages.0.content.2.image_url.url").String())
+	assert.Equal(t, "[media:2]", gjson.GetBytes(view, "inlineData.data").String())
+	assert.Equal(t, "read_file", gjson.GetBytes(view, "tools.0.function.name").String())
+}

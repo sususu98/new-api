@@ -94,6 +94,15 @@ func hasMediaMarker(body []byte) bool {
 		bytes.Contains(body, []byte("mimeType"))
 }
 
+func hasMediaMarkerString(raw string) bool {
+	return strings.Contains(raw, "base64") ||
+		strings.Contains(raw, "nlineData") ||
+		strings.Contains(raw, "nline_data") ||
+		strings.Contains(raw, "input_audio") ||
+		strings.Contains(raw, "mime_type") ||
+		strings.Contains(raw, "mimeType")
+}
+
 // scanMedia finds the inline media of a JSON body and returns the body with
 // each media string replaced by "[media:N]", the view a stage hook reads.
 func scanMedia(body []byte) ([]byte, []inlineMedia) {
@@ -101,7 +110,9 @@ func scanMedia(body []byte) ([]byte, []inlineMedia) {
 		return body, nil
 	}
 	var view bytes.Buffer
-	view.Grow(len(body))
+	// Cap initial reservation so multi-MiB base64 bodies whose stripped view is
+	// much smaller do not allocate a full-size throwaway buffer every call.
+	view.Grow(min(len(body), 256<<10))
 	var media []inlineMedia
 	walkMedia(gjson.ParseBytes(body), "", "", &view, &media)
 	if len(media) == 0 {
@@ -113,6 +124,12 @@ func scanMedia(body []byte) ([]byte, []inlineMedia) {
 func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia) {
 	switch {
 	case value.IsObject():
+		// Subtrees without any media marker cannot yield inline media (except an
+		// input_audio child object whose marker is the parent key).
+		if key != "input_audio" && !hasMediaMarkerString(value.Raw) {
+			view.WriteString(value.Raw)
+			return
+		}
 		mimeMember := ""
 		blockType := value.Get("type").Str
 		if blockType == "base64" && value.Get("media_type").Type == gjson.String {
@@ -167,6 +184,10 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 			}
 		}
 	case value.IsArray():
+		if !hasMediaMarkerString(value.Raw) {
+			view.WriteString(value.Raw)
+			return
+		}
 		view.WriteByte('[')
 		index := 0
 		value.ForEach(func(_, item gjson.Result) bool {
@@ -179,10 +200,14 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 		})
 		view.WriteByte(']')
 	case value.Type == gjson.String:
-		if header, data, found := strings.Cut(value.Str, ","); found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
-			mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
-			writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, data: data})
-			return
+		// Avoid gjson string unescaping (value.Str) on large text/tool strings that
+		// cannot be a data:...;base64,... URL.
+		if len(value.Raw) > 15 && (value.Raw[1] == 'd' || value.Raw[1] == '\\') && (strings.HasPrefix(value.Raw, `"data:`) || strings.Contains(value.Raw[:min(len(value.Raw), 32)], `\u`)) {
+			if header, data, found := strings.Cut(value.Str, ","); found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
+				mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
+				writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, data: data})
+				return
+			}
 		}
 		view.WriteString(value.Raw)
 	default:

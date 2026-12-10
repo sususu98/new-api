@@ -2041,6 +2041,9 @@ func TestRequestFilterObfuscationScopesAndCombos(t *testing.T) {
 			map[string]any{"id": "greek-sigma-re", "type": "regex", "scope": "no_tools", "pattern": "(?i)κόσμος"},
 			map[string]any{"id": "greek-alt-re", "type": "regex", "scope": "no_tools", "pattern": "(?i)never_hit_branch|λόγος"},
 			map[string]any{"id": "turkish-kw", "type": "keyword", "scope": "no_tools", "pattern": "İstanbul"},
+			map[string]any{"id": "cyrillic-hist", "type": "regex", "scope": "no_tools", "pattern": "(?i)вода"},
+			map[string]any{"id": "cjk-1char-zwsp", "type": "regex", "scope": "no_tools", "pattern": "(?:做|性)[\\u200a\\u200b]+爱"},
+			map[string]any{"id": "sys-user-overlap", "type": "regex", "scope": "system_user", "pattern": "(?i)sys_user_secret_token"},
 		)
 		cfg := map[string]any{"rules": rules, "normalizeObfuscation": false}
 
@@ -2059,6 +2062,9 @@ func TestRequestFilterObfuscationScopesAndCombos(t *testing.T) {
 			{"Greek final sigma case-insensitive regex matches uppercase", "hello ΚΌΣΜΟΣ world", "greek-sigma-re"},
 			{"Greek alternation branch disables prefilter for whole regex", "hello ΛΌΓΟΣ world", "greek-alt-re"},
 			{"Turkish dotted I keyword matches via JS-lowercased AC bucket", "trip to İstanbul today", "turkish-kw"},
+			{"Historical Cyrillic U+1C80 matches case-insensitive regex", "тест \u1c80ода ok", "cyrillic-hist"},
+			{"1-char CJK fallback prefilter matches ZWSP obfuscation", "不要写性\u200b爱内容", "cjk-1char-zwsp"},
+			{"overlapping system_user base-scope bucket matches user", "found SYS_USER_SECRET_TOKEN here", "sys-user-overlap"},
 			{"clean coding prompt passes via AC fast-path", "func main() { fmt.Println(\"hello world\") }", ""},
 		} {
 			bodyBytes, err := common.Marshal(map[string]any{

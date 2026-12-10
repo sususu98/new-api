@@ -9,11 +9,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/MoeForge/moejs"
-	goahocorasick "github.com/anknown/ahocorasick"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -29,9 +29,12 @@ const (
 	maxLiteralMatcherCaches = 128
 )
 
-// keywordSearchChunk is how many runes of text one automaton search reads at
-// least. A search keeps every match it finds, so text is searched a chunk at
-// a time until the limit of keywords is found.
+// maxDFACells bounds the flat alphabet-compressed DFA table to <= ~4 MiB per
+// matcher; larger automatons stay in compact root-table + sorted-edge NFA form.
+const maxDFACells = 1_000_000
+
+// keywordSearchChunk is kept for compatibility with tests that exercise long
+// texts spanning chunk boundaries.
 const keywordSearchChunk = 4096
 
 // keywordBuilds counts the matchers built, for tests.
@@ -48,14 +51,194 @@ type keywordList struct {
 	built   [2]*keywordMatcher
 }
 
+type acEdge struct {
+	b    byte
+	next int32
+}
+
+type acNode struct {
+	edges []acEdge
+	fail  int32
+}
+
+// keywordMatcher is a zero-allocation UTF-8 byte-level Aho-Corasick automaton.
+// Small/medium automatons promote to a flat alphabet-compressed DFA table; very
+// large ones stay in compact sorted-edge NFA form with an O(1) root jump table.
 type keywordMatcher struct {
-	// machine is nil when the list is empty.
-	machine *goahocorasick.Machine
-	// longest is the rune length of the longest keyword.
-	longest int
-	// spelling maps a lowercased keyword to its spelling in the list; nil
-	// for a case-sensitive matcher.
-	spelling map[string]string
+	caseSensitive bool
+	words         []string // output spellings indexed by matchWord[state]
+	matchWord     []int32  // index into words, or -1
+	dictLink      []int32  // nearest strict suffix state with matchWord >= 0, or -1
+	outHead       []int32  // state if matchWord[state] >= 0, else dictLink[state]
+
+	// Flat DFA representation (active when dfa != nil).
+	dfa    []int32
+	alpha  [256]uint8
+	stride int
+
+	// Compact NFA fallback (active when dfa == nil && len(nodes) > 0).
+	rootNext [256]int32
+	nodes    []acNode
+}
+
+func findACEdge(edges []acEdge, b byte) int32 {
+	n := len(edges)
+	if n <= 8 {
+		for i := 0; i < n; i++ {
+			if edges[i].b == b {
+				return edges[i].next
+			}
+		}
+		return -1
+	}
+	lo, hi := 0, n-1
+	for lo <= hi {
+		mid := int(uint(lo+hi) >> 1)
+		mb := edges[mid].b
+		if mb == b {
+			return edges[mid].next
+		}
+		if mb < b {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return -1
+}
+
+func insertACEdge(edges []acEdge, b byte, next int32) []acEdge {
+	pos := len(edges)
+	for i := 0; i < len(edges); i++ {
+		if edges[i].b > b {
+			pos = i
+			break
+		}
+	}
+	edges = append(edges, acEdge{})
+	copy(edges[pos+1:], edges[pos:])
+	edges[pos] = acEdge{b: b, next: next}
+	return edges
+}
+
+func buildByteACMatcher(words []string, caseSensitive bool) *keywordMatcher {
+	m := &keywordMatcher{caseSensitive: caseSensitive}
+	if len(words) == 0 {
+		return m
+	}
+	seen := make(map[string]struct{}, len(words))
+	nodes := make([]acNode, 1, min(len(words)*4+1, 65536))
+	matchWord := []int32{-1}
+	var used [256]bool
+
+	for _, raw := range words {
+		if raw == "" {
+			continue
+		}
+		pat := raw
+		if !caseSensitive {
+			pat = strings.ToLower(raw)
+		}
+		if _, dup := seen[pat]; dup {
+			continue
+		}
+		seen[pat] = struct{}{}
+		wordIdx := int32(len(m.words))
+		m.words = append(m.words, raw)
+
+		cur := int32(0)
+		for i := 0; i < len(pat); i++ {
+			b := pat[i]
+			used[b] = true
+			nxt := findACEdge(nodes[cur].edges, b)
+			if nxt < 0 {
+				nxt = int32(len(nodes))
+				nodes = append(nodes, acNode{})
+				matchWord = append(matchWord, -1)
+				nodes[cur].edges = insertACEdge(nodes[cur].edges, b, nxt)
+			}
+			cur = nxt
+		}
+		matchWord[cur] = wordIdx
+	}
+	if len(m.words) == 0 {
+		return m
+	}
+
+	numStates := len(nodes)
+	dictLink := make([]int32, numStates)
+	for i := range dictLink {
+		dictLink[i] = -1
+	}
+
+	// BFS failure & dictionary suffix links; queue preserves BFS order for DFA build.
+	queue := make([]int32, 0, numStates)
+	for _, e := range nodes[0].edges {
+		m.rootNext[e.b] = e.next
+		queue = append(queue, e.next)
+	}
+	for head := 0; head < len(queue); head++ {
+		u := queue[head]
+		for _, e := range nodes[u].edges {
+			v := e.next
+			f := nodes[u].fail
+			for f != 0 && findACEdge(nodes[f].edges, e.b) < 0 {
+				f = nodes[f].fail
+			}
+			if f == 0 {
+				nodes[v].fail = m.rootNext[e.b]
+			} else {
+				nodes[v].fail = findACEdge(nodes[f].edges, e.b)
+			}
+			failState := nodes[v].fail
+			if matchWord[failState] >= 0 {
+				dictLink[v] = failState
+			} else {
+				dictLink[v] = dictLink[failState]
+			}
+			queue = append(queue, v)
+		}
+	}
+
+	outHead := make([]int32, numStates)
+	for s := 0; s < numStates; s++ {
+		if matchWord[s] >= 0 {
+			outHead[s] = int32(s)
+		} else {
+			outHead[s] = dictLink[s]
+		}
+	}
+	m.matchWord = matchWord
+	m.dictLink = dictLink
+	m.outHead = outHead
+
+	// Alphabet compression: class 0 represents all bytes never seen in any pattern.
+	classCount := 1
+	for b := 0; b < 256; b++ {
+		if used[b] {
+			m.alpha[b] = uint8(classCount)
+			classCount++
+		}
+	}
+	if classCount <= 256 && int64(numStates)*int64(classCount) <= maxDFACells {
+		dfa := make([]int32, numStates*classCount)
+		for _, e := range nodes[0].edges {
+			dfa[int(m.alpha[e.b])] = e.next
+		}
+		for _, u := range queue {
+			failRow := int(nodes[u].fail) * classCount
+			uRow := int(u) * classCount
+			copy(dfa[uRow:uRow+classCount], dfa[failRow:failRow+classCount])
+			for _, e := range nodes[u].edges {
+				dfa[uRow+int(m.alpha[e.b])] = e.next
+			}
+		}
+		m.dfa = dfa
+		m.stride = classCount
+	} else {
+		m.nodes = nodes
+	}
+	return m
 }
 
 func newKeywordList(text string, hash [sha256.Size]byte) *keywordList {
@@ -83,31 +266,7 @@ func (l *keywordList) matcher(caseSensitive bool) *keywordMatcher {
 	}
 	l.once[variant].Do(func() {
 		keywordBuilds.Add(1)
-		matcher := &keywordMatcher{}
-		keywords := make([][]rune, 0, len(l.words))
-		if !caseSensitive {
-			matcher.spelling = make(map[string]string, len(l.words))
-		}
-		for _, word := range l.words {
-			if !caseSensitive {
-				lowered := strings.ToLower(word)
-				if _, duplicate := matcher.spelling[lowered]; duplicate {
-					continue
-				}
-				matcher.spelling[lowered] = word
-				word = lowered
-			}
-			runes := []rune(word)
-			keywords = append(keywords, runes)
-			matcher.longest = max(matcher.longest, len(runes))
-		}
-		if len(keywords) > 0 {
-			machine := new(goahocorasick.Machine)
-			if machine.Build(keywords) == nil {
-				matcher.machine = machine
-			}
-		}
-		l.built[variant] = matcher
+		l.built[variant] = buildByteACMatcher(l.words, caseSensitive)
 	})
 	return l.built[variant]
 }
@@ -115,45 +274,202 @@ func (l *keywordList) matcher(caseSensitive bool) *keywordMatcher {
 // find returns the distinct keywords in text, as the list spells them, in
 // the order they first end in text; at most limit.
 func (m *keywordMatcher) find(text string, limit int) []string {
-	if m.machine == nil || text == "" {
+	if len(m.words) == 0 || text == "" || limit <= 0 {
 		return nil
 	}
-	if m.spelling != nil {
-		text = strings.ToLower(text)
-	}
 	var found []string
-	// Each chunk starts with the last runes of the one before, one fewer
-	// than the longest keyword, so a keyword across two chunks lies whole in
-	// the second; one that ends in those runes was found in the first.
-	chunk := make([]rune, 0, max(keywordSearchChunk, 2*m.longest))
-	for rest := text; ; {
-		for len(chunk) < cap(chunk) && rest != "" {
-			if b := rest[0]; b < utf8.RuneSelf {
-				chunk = append(chunk, rune(b))
-				rest = rest[1:]
+	var smallSeen [16]int32
+	smallN := 0
+	var largeSeen map[int32]struct{}
+
+	emit := func(out int32) bool {
+		for s := out; s >= 0; s = m.dictLink[s] {
+			wIdx := m.matchWord[s]
+			if wIdx < 0 {
 				continue
 			}
-			char, size := utf8.DecodeRuneInString(rest)
-			chunk = append(chunk, char)
-			rest = rest[size:]
+			if largeSeen != nil {
+				if _, dup := largeSeen[wIdx]; dup {
+					continue
+				}
+				largeSeen[wIdx] = struct{}{}
+			} else {
+				dup := false
+				for k := 0; k < smallN; k++ {
+					if smallSeen[k] == wIdx {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				if smallN < len(smallSeen) {
+					smallSeen[smallN] = wIdx
+					smallN++
+				} else {
+					largeSeen = make(map[int32]struct{}, min(limit, 64))
+					for k := 0; k < smallN; k++ {
+						largeSeen[smallSeen[k]] = struct{}{}
+					}
+					largeSeen[wIdx] = struct{}{}
+				}
+			}
+			found = append(found, m.words[wIdx])
+			if len(found) == limit {
+				return true
+			}
 		}
-		for _, term := range m.machine.MultiPatternSearch(chunk, false) {
-			word := string(term.Word)
-			if m.spelling != nil {
-				word = m.spelling[word]
+		return false
+	}
+
+	state := int32(0)
+	outHead := m.outHead
+
+	if m.dfa != nil {
+		dfa := m.dfa
+		stride := m.stride
+		alpha := &m.alpha
+		if m.caseSensitive {
+			for i := 0; i < len(text); i++ {
+				state = dfa[int(state)*stride+int(alpha[text[i]])]
+				if out := outHead[state]; out >= 0 {
+					if emit(out) {
+						return found
+					}
+				}
 			}
-			if slices.Contains(found, word) {
+			return found
+		}
+		// Case-insensitive streaming UTF-8 lowercasing (matches strings.ToLower
+		// without allocating a lowercased copy of text).
+		var runeBuf [utf8.UTFMax]byte
+		for i := 0; i < len(text); {
+			b := text[i]
+			if b < utf8.RuneSelf {
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				state = dfa[int(state)*stride+int(alpha[b])]
+				if out := outHead[state]; out >= 0 {
+					if emit(out) {
+						return found
+					}
+				}
+				i++
 				continue
 			}
-			if found = append(found, word); len(found) == limit {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if (r >= 0x3000 && r <= 0x9FFF) || (r >= 0xAC00 && r <= 0xD7AF) {
+				for j := 0; j < size; j++ {
+					state = dfa[int(state)*stride+int(alpha[text[i+j]])]
+					if out := outHead[state]; out >= 0 {
+						if emit(out) {
+							return found
+						}
+					}
+				}
+				i += size
+				continue
+			}
+			if lr := unicode.ToLower(r); lr != r {
+				n := utf8.EncodeRune(runeBuf[:], lr)
+				for j := 0; j < n; j++ {
+					state = dfa[int(state)*stride+int(alpha[runeBuf[j]])]
+					if out := outHead[state]; out >= 0 {
+						if emit(out) {
+							return found
+						}
+					}
+				}
+				i += size
+				continue
+			}
+			for j := 0; j < size; j++ {
+				state = dfa[int(state)*stride+int(alpha[text[i+j]])]
+				if out := outHead[state]; out >= 0 {
+					if emit(out) {
+						return found
+					}
+				}
+			}
+			i += size
+		}
+		return found
+	}
+
+	// Compact NFA fallback (used for very large >maxDFACells automatons).
+	nodes := m.nodes
+	rootNext := &m.rootNext
+	stepNFA := func(b byte) bool {
+		if state == 0 {
+			state = rootNext[b]
+		} else {
+			for state != 0 {
+				if nxt := findACEdge(nodes[state].edges, b); nxt >= 0 {
+					state = nxt
+					break
+				}
+				state = nodes[state].fail
+			}
+			if state == 0 {
+				state = rootNext[b]
+			}
+		}
+		if out := outHead[state]; out >= 0 {
+			return emit(out)
+		}
+		return false
+	}
+	if m.caseSensitive {
+		for i := 0; i < len(text); i++ {
+			if stepNFA(text[i]) {
 				return found
 			}
 		}
-		if rest == "" {
-			return found
-		}
-		chunk = append(chunk[:0], chunk[len(chunk)-(m.longest-1):]...)
+		return found
 	}
+	var runeBuf [utf8.UTFMax]byte
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if stepNFA(b) {
+				return found
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if (r >= 0x3000 && r <= 0x9FFF) || (r >= 0xAC00 && r <= 0xD7AF) {
+			for j := 0; j < size; j++ {
+				if stepNFA(text[i+j]) {
+					return found
+				}
+			}
+			i += size
+			continue
+		}
+		if lr := unicode.ToLower(r); lr != r {
+			n := utf8.EncodeRune(runeBuf[:], lr)
+			for j := 0; j < n; j++ {
+				if stepNFA(runeBuf[j]) {
+					return found
+				}
+			}
+			i += size
+			continue
+		}
+		for j := 0; j < size; j++ {
+			if stepNFA(text[i+j]) {
+				return found
+			}
+		}
+		i += size
+	}
+	return found
 }
 
 // instanceKeywords is what an instance config's keywords fields hold, for
@@ -289,37 +605,6 @@ var (
 	literalMatcherCacheCount atomic.Int64
 )
 
-func buildLiteralMatcher(words []string, caseSensitive bool) *keywordMatcher {
-	matcher := &keywordMatcher{}
-	keywords := make([][]rune, 0, len(words))
-	if !caseSensitive {
-		matcher.spelling = make(map[string]string, len(words))
-	}
-	for _, word := range words {
-		if word == "" {
-			continue
-		}
-		if !caseSensitive {
-			lowered := strings.ToLower(word)
-			if _, duplicate := matcher.spelling[lowered]; duplicate {
-				continue
-			}
-			matcher.spelling[lowered] = word
-			word = lowered
-		}
-		runes := []rune(word)
-		keywords = append(keywords, runes)
-		matcher.longest = max(matcher.longest, len(runes))
-	}
-	if len(keywords) > 0 {
-		machine := new(goahocorasick.Machine)
-		if machine.Build(keywords) == nil {
-			matcher.machine = machine
-		}
-	}
-	return matcher
-}
-
 func cachedLiteralMatcher(words []string, caseSensitive bool) *keywordMatcher {
 	h := sha256.New()
 	var lenBuf [8]byte
@@ -334,7 +619,7 @@ func cachedLiteralMatcher(words []string, caseSensitive bool) *keywordMatcher {
 	if cached, ok := literalMatcherCache.Load(key); ok {
 		return cached.(*keywordMatcher)
 	}
-	matcher := buildLiteralMatcher(words, caseSensitive)
+	matcher := buildByteACMatcher(words, caseSensitive)
 	if _, loaded := literalMatcherCache.LoadOrStore(key, matcher); !loaded {
 		if literalMatcherCacheCount.Add(1) > maxLiteralMatcherCaches {
 			literalMatcherCache.Clear()

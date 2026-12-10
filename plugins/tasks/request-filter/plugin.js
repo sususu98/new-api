@@ -6,7 +6,7 @@ export const meta = {
     en: "Rejects requests whose text matches a keyword, regular expression, or multi-signal combination rule",
     zh: "拒绝文本命中关键词、正则表达式或多信号组合规则的请求",
   },
-  version: "1.3.0",
+  version: "1.3.1",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -933,11 +933,35 @@ const AC_PREFILTER_MATCH_LIMIT = 256;
 // А-Я/а-я/Ё/ё, and strictly caseless CJK/Kana/Hangul blocks). Characters with
 // multi-target or asymmetric folding (e.g. Greek ς/σ/Σ, Turkish İ/ı, German ß)
 // return false so the regex is never skipped by a lowercase prefilter.
+function isCaselessCJKOrHangul(ch) {
+  if (!ch || ch.length !== 1) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 0x3000 && code <= 0x9fff) || (code >= 0xac00 && code <= 0xd7af);
+}
+
+// isSafeCaseInsensitiveRegexChar returns true ONLY for characters whose
+// ECMAScript non-/u RegExp /i case folding is provably 1:1 bijective and
+// identical to JS String.prototype.toLowerCase() (ASCII, caseless CJK/Kana/
+// Hangul, and standard Cyrillic excluding the 6 letters В/Д/О/С/Т/Ъ that have
+// U+1C80..U+1C88 historical Cyrillic fold targets).
 function isSafeCaseInsensitiveRegexChar(ch) {
   const code = ch.charCodeAt(0);
   if (code <= 0x7f) return true;
-  if ((code >= 0x0410 && code <= 0x044f) || code === 0x0401 || code === 0x0451) return true;
   if ((code >= 0x3000 && code <= 0x9fff) || (code >= 0xac00 && code <= 0xd7af)) return true;
+  if ((code >= 0x0410 && code <= 0x044f) || code === 0x0401 || code === 0x0451) {
+    // Exclude В/в, Д/д, О/о, С/с, Т/т, Ъ/ъ (multi-target U+1C80..U+1C88 folding).
+    if (
+      code === 0x0412 || code === 0x0432 ||
+      code === 0x0414 || code === 0x0434 ||
+      code === 0x041e || code === 0x043e ||
+      code === 0x0421 || code === 0x0441 ||
+      code === 0x0422 || code === 0x0442 ||
+      code === 0x042a || code === 0x044a
+    ) {
+      return false;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -991,7 +1015,7 @@ function normalizeLiteralSet(set, caseSensitive) {
   const dedup = [];
   for (let i = 0; i < set.length; i++) {
     const raw = caseSensitive ? set[i] : set[i].toLowerCase();
-    if (raw.length < MIN_PREFILTER_LITERAL_LEN) return null;
+    if (raw.length < MIN_PREFILTER_LITERAL_LEN && !isCaselessCJKOrHangul(raw)) return null;
     if (!dedup.includes(raw)) dedup.push(raw);
   }
   // Drop redundant longer literals that already contain a shorter one in the set.
@@ -1001,12 +1025,14 @@ function normalizeLiteralSet(set, caseSensitive) {
 }
 
 function scoreLiteralSet(set) {
-  // Prefer fewer literals first, then longer minimum literal length.
+  // Strongly prefer sets where every literal has length >= 2 over 1-char CJK
+  // fallbacks, then fewer literals, then longer minimum literal length.
   let minLen = Infinity;
   for (let i = 0; i < set.length; i++) {
     if (set[i].length < minLen) minLen = set[i].length;
   }
-  return (MAX_PREFILTER_LITERALS + 1 - set.length) * 1000 + Math.min(minLen, 500);
+  const multiBonus = minLen >= MIN_PREFILTER_LITERAL_LEN ? 100000 : 0;
+  return multiBonus + (MAX_PREFILTER_LITERALS + 1 - set.length) * 1000 + Math.min(minLen, 500);
 }
 
 function parseRegexRequiredLiterals(source, start, end, caseSensitive, depth) {
@@ -1068,7 +1094,7 @@ function parseBranchRequiredLiterals(source, start, end, caseSensitive, depth) {
     }
   };
   const flushLit = () => {
-    if (litRun.length >= MIN_PREFILTER_LITERAL_LEN) consider([litRun]);
+    if (litRun.length >= MIN_PREFILTER_LITERAL_LEN || isCaselessCJKOrHangul(litRun)) consider([litRun]);
     litRun = "";
   };
 
@@ -1441,16 +1467,16 @@ function prepareEntries(entries, normalize, computeLowered) {
   return prepared;
 }
 
-// buildLiteralBuckets collects all required prefilter literals grouped by
-// (scopeKey, caseSensitive) so makeScopeIndex can scan large rulebooks in ONE
-// native Go Aho-Corasick pass via utils.matchLiterals instead of N separate scans.
+const BASE_SCOPES = ["system", "user", "assistant", "tools"];
+
+// buildLiteralBuckets collects required prefilter literals per disjoint base
+// scope ("system", "user", "assistant", "tools") and caseSensitivity so
+// overlapping rule scopes (e.g. no_tools + system_user + all) scan each base
+// scope's text AT MOST ONCE via utils.matchLiterals.
 function buildLiteralBuckets(rules, comboRules) {
   const buckets = Object.create(null);
-  const addMatcher = (matcher, scopeKey) => {
-    const cs = matcher.caseSensitive === true;
-    const lits = matcher.regex ? matcher.reqLiterals : matcher.keyword ? [matcher.keyword] : null;
-    if (!lits || lits.length === 0) return;
-    const bKey = scopeKey + (cs ? "\u00001" : "\u00000");
+  const addToScope = (baseScope, cs, lits) => {
+    const bKey = baseScope + (cs ? "\u00001" : "\u00000");
     let bucket = buckets[bKey];
     if (!bucket) {
       bucket = { list: [], set: new Set(), bytes: 0, overflow: false };
@@ -1469,20 +1495,29 @@ function buildLiteralBuckets(rules, comboRules) {
       bucket.bytes += lit.length * 3;
     }
   };
+  const addMatcher = (matcher, scopes) => {
+    const cs = matcher.caseSensitive === true;
+    const lits = matcher.regex ? matcher.reqLiterals : matcher.keyword ? [matcher.keyword] : null;
+    if (!lits || lits.length === 0) return;
+    const targets = scopes || BASE_SCOPES;
+    for (let i = 0; i < targets.length; i++) {
+      addToScope(targets[i], cs, lits);
+    }
+  };
   for (let i = 0; i < rules.length; i++) {
-    addMatcher(rules[i], rules[i].scopeKey);
+    addMatcher(rules[i], rules[i].scopes);
   }
   for (let i = 0; i < comboRules.length; i++) {
     const combo = comboRules[i];
     for (let g = 0; g < combo.groups.length; g++) {
       const matchers = combo.groups[g].matchers;
       for (let m = 0; m < matchers.length; m++) {
-        addMatcher(matchers[m], combo.scopeKey);
+        addMatcher(matchers[m], combo.scopes);
       }
     }
     if (combo.excludes) {
       for (let e = 0; e < combo.excludes.length; e++) {
-        addMatcher(combo.excludes[e], combo.scopeKey);
+        addMatcher(combo.excludes[e], combo.scopes);
       }
     }
   }
@@ -1496,16 +1531,19 @@ function buildLiteralBuckets(rules, comboRules) {
   return out;
 }
 
-// makeScopeIndex lazily caches concatenated scope text and single-pass
-// Aho-Corasick literal hits per (scopeKey, caseSensitive) bucket.
+// makeScopeIndex lazily caches concatenated text and single-pass Aho-Corasick
+// literal hits per disjoint base scope so system/user/assistant/tools text is
+// never joined, lowercased, or scanned more than once across rules & combos.
 function makeScopeIndex(prepared, literalBuckets) {
   const byScope = Object.create(null);
+  const presentScopes = [];
   for (let i = 0; i < prepared.length; i++) {
     const entry = prepared[i];
     let list = byScope[entry.scope];
     if (!list) {
       list = [];
       byScope[entry.scope] = list;
+      presentScopes.push(entry.scope);
     }
     for (let v = 0; v < entry.variants.length; v++) {
       list.push(entry.variants[v]);
@@ -1516,38 +1554,26 @@ function makeScopeIndex(prepared, literalBuckets) {
   const acCache = Object.create(null);
   const hasNativeMatchLiterals = typeof utils !== "undefined" && typeof utils.matchLiterals === "function";
 
-  const getRaw = (scopes, scopeKey) => {
-    const key = scopeKey || "*";
-    if (key in rawCache) return rawCache[key];
-    const parts = [];
-    if (!scopes) {
-      for (const s in byScope) {
-        if (byScope[s].length > 0) parts.push(byScope[s].join("\n"));
-      }
-    } else {
-      for (let i = 0; i < scopes.length; i++) {
-        const list = byScope[scopes[i]];
-        if (list && list.length > 0) parts.push(list.join("\n"));
-      }
-    }
-    const text = parts.join("\n");
-    rawCache[key] = text;
+  const getBaseRaw = (baseScope) => {
+    if (baseScope in rawCache) return rawCache[baseScope];
+    const list = byScope[baseScope];
+    const text = list && list.length > 0 ? list.join("\n") : "";
+    rawCache[baseScope] = text;
     return text;
   };
 
-  const getText = (scopes, scopeKey, caseSensitive) => {
-    if (caseSensitive) return getRaw(scopes, scopeKey);
-    const key = scopeKey || "*";
-    if (key in lowCache) return lowCache[key];
-    const raw = getRaw(scopes, scopeKey);
+  const getBaseText = (baseScope, caseSensitive) => {
+    if (caseSensitive) return getBaseRaw(baseScope);
+    if (baseScope in lowCache) return lowCache[baseScope];
+    const raw = getBaseRaw(baseScope);
     const low = raw === "" ? "" : raw.toLowerCase();
-    lowCache[key] = low;
+    lowCache[baseScope] = low;
     return low;
   };
 
-  const getACSet = (scopes, scopeKey, caseSensitive) => {
+  const getBaseACSet = (baseScope, caseSensitive) => {
     if (!hasNativeMatchLiterals || !literalBuckets) return null;
-    const bKey = (scopeKey || "*") + (caseSensitive ? "\u00001" : "\u00000");
+    const bKey = baseScope + (caseSensitive ? "\u00001" : "\u00000");
     if (bKey in acCache) return acCache[bKey];
     const bucketLits = literalBuckets[bKey];
     if (!bucketLits) {
@@ -1557,7 +1583,7 @@ function makeScopeIndex(prepared, literalBuckets) {
     // For case-insensitive buckets, scan the JS-lowercased scope text with
     // caseSensitive: true so Go's strings.ToLower never diverges from JS's
     // String.prototype.toLowerCase() (e.g. Turkish İ -> "i\u0307" vs "i").
-    const scanText = getText(scopes, scopeKey, caseSensitive);
+    const scanText = getBaseText(baseScope, caseSensitive);
     if (scanText === "") {
       const empty = new Set();
       acCache[bKey] = empty;
@@ -1576,19 +1602,24 @@ function makeScopeIndex(prepared, literalBuckets) {
   };
 
   return {
-    hasAnyLiteral: function (lits, scopes, scopeKey, caseSensitive) {
-      const acSet = getACSet(scopes, scopeKey, caseSensitive);
-      if (acSet !== null) {
-        if (acSet.size === 0) return false;
-        for (let i = 0; i < lits.length; i++) {
-          if (acSet.has(lits[i])) return true;
+    hasAnyLiteral: function (lits, scopes, _scopeKey, caseSensitive) {
+      const targets = scopes || presentScopes;
+      for (let t = 0; t < targets.length; t++) {
+        const s = targets[t];
+        if (!(s in byScope)) continue;
+        const acSet = getBaseACSet(s, caseSensitive);
+        if (acSet !== null) {
+          if (acSet.size === 0) continue;
+          for (let i = 0; i < lits.length; i++) {
+            if (acSet.has(lits[i])) return true;
+          }
+          continue;
         }
-        return false;
-      }
-      const text = getText(scopes, scopeKey, caseSensitive);
-      if (text === "") return false;
-      for (let i = 0; i < lits.length; i++) {
-        if (text.includes(lits[i])) return true;
+        const text = getBaseText(s, caseSensitive);
+        if (text === "") continue;
+        for (let i = 0; i < lits.length; i++) {
+          if (text.includes(lits[i])) return true;
+        }
       }
       return false;
     },
