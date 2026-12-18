@@ -560,6 +560,11 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()
 		if generalSettings.PingIntervalEnabled && !info.DisablePing {
+			if info.RelayFormat != "" {
+				common2.SetContextKey(c, appconstant.ContextKeyRelayFormat, info.RelayFormat)
+			} else if info.RelayMode == constant.RelayModeGemini {
+				common2.SetContextKey(c, appconstant.ContextKeyRelayFormat, types.RelayFormatGemini)
+			}
 			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
 			defer stopPinger()

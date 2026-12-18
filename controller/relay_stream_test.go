@@ -323,3 +323,46 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))
 }
+
+func TestDoRequestKeepAlive_GeminiUsesEmptyFrame(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousInterval
+	})
+	service.InitHttpClient()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(1250 * time.Millisecond):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`+"\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/agy/gemini-4-neon:streamGenerateContent?alt=sse", nil)
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		RelayFormat: types.RelayFormatGemini,
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstream.URL, strings.NewReader("{}"))
+	require.NoError(t, err)
+	resp, err := channel.DoRequest(c, req, info)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	_, err = io.Copy(c.Writer, resp.Body)
+	require.NoError(t, err)
+
+	body := recorder.Body.String()
+	require.NotContains(t, body, ": PING")
+	require.True(t, strings.HasPrefix(body, "\n\n"), "expected pre-TTFT empty SSE frame, got %q", body)
+	require.True(t, strings.HasSuffix(body, `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`+"\n\n"))
+}

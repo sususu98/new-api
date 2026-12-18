@@ -14,10 +14,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -46,6 +49,7 @@ type streamConverter struct {
 	// clientStream is set for a streaming client, which gets events.
 	clientStream bool
 	disablePing  bool
+	relayFormat  types.RelayFormat
 	pending      bytes.Buffer
 	done         bool
 	// chunked is set once the plugin returned chunks, body once it returned
@@ -69,6 +73,10 @@ type streamConverter struct {
 func (a *Adaptor) newStreamConverter(c *gin.Context, info *relaycommon.RelayInfo, state json.RawMessage, upstream io.Closer, session *websocket.Conn) *streamConverter {
 	hookCtx := a.hookContext(c, info)
 	hookCtx.State = state
+	relayFormat := info.RelayFormat
+	if relayFormat == "" && info.RelayMode == relayconstant.RelayModeGemini {
+		relayFormat = types.RelayFormatGemini
+	}
 	return &streamConverter{
 		ctx:          c.Request.Context(),
 		adaptor:      a,
@@ -77,6 +85,7 @@ func (a *Adaptor) newStreamConverter(c *gin.Context, info *relaycommon.RelayInfo
 		session:      session,
 		clientStream: info.IsStream,
 		disablePing:  info.DisablePing,
+		relayFormat:  relayFormat,
 	}
 }
 
@@ -99,6 +108,9 @@ func (s *streamConverter) streamSource(resp *http.Response) eventSource {
 func (s *streamConverter) respond(c *gin.Context, header http.Header) (*http.Response, error) {
 	stopPinger := func() {}
 	if generalSettings := operation_setting.GetGeneralSetting(); s.clientStream && generalSettings.PingIntervalEnabled && !s.disablePing {
+		if s.relayFormat != "" {
+			common.SetContextKey(c, constant.ContextKeyRelayFormat, s.relayFormat)
+		}
 		stopPinger = helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 	}
 	upstreamErr, err := s.prime(time.Duration(constant.StreamingTimeout) * time.Second)

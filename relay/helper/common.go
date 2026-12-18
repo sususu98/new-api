@@ -268,7 +268,16 @@ func StringData(c *gin.Context, str string) error {
 	return FlushWriter(c)
 }
 
-func PingData(c *gin.Context) error {
+var (
+	defaultSSEPingFrame = []byte(": PING\n\n")
+	// geminiSSEPingFrame is an empty SSE frame used for native Gemini SSE
+	// keep-alives. Official Gemini SDKs (@google/genai <= 1.30.0 used by
+	// Gemini CLI, google-genai Python, and google.golang.org/genai) skip
+	// empty frames but fail on SSE comment lines like ": PING\n\n".
+	geminiSSEPingFrame = []byte("\n\n")
+)
+
+func pingDataForFormat(c *gin.Context, format types.RelayFormat) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
 	}
@@ -277,10 +286,25 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(": PING\n\n")); err != nil {
+	if format == "" {
+		if v, ok := common.GetContextKeyType[types.RelayFormat](c, constant.ContextKeyRelayFormat); ok {
+			format = v
+		} else if s := common.GetContextKeyString(c, constant.ContextKeyRelayFormat); s != "" {
+			format = types.RelayFormat(s)
+		}
+	}
+	frame := defaultSSEPingFrame
+	if format == types.RelayFormatGemini {
+		frame = geminiSSEPingFrame
+	}
+	if _, err := c.Writer.Write(frame); err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
 	return FlushWriter(c)
+}
+
+func PingData(c *gin.Context) error {
+	return pingDataForFormat(c, "")
 }
 
 func ObjectData(c *gin.Context, object any) error {

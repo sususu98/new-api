@@ -7,14 +7,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -475,6 +478,155 @@ func TestStreamScannerHandler_PingDisabledByRelayInfo(t *testing.T) {
 	body := recorder.Body.String()
 	pingCount := strings.Count(body, ": PING")
 	assert.Equal(t, 0, pingCount, "pings should be disabled when DisablePing=true")
+}
+
+// assertGeminiSDKCompatibleSSE verifies a wire SSE stream against both:
+//  1. @google/genai 1.30.0 (used by Gemini CLI), which matches leading
+//     ^\s*data: (.*)(?:\n\n|\r\r|\r\n\r\n) and throws
+//     "Incomplete JSON segment at the end" if any non-whitespace remains;
+//  2. google.golang.org/genai, which skips empty lines/frames and rejects
+//     non-data frames such as ": PING".
+func assertGeminiSDKCompatibleSSE(t *testing.T, body string, wantPayloads []string) {
+	t.Helper()
+
+	responseLineRE := regexp.MustCompile("^\\s*data: (.*)(?:\n\n|\r\r|\r\n\r\n)")
+	remaining := body
+	var jsPayloads []string
+	for {
+		loc := responseLineRE.FindStringSubmatchIndex(remaining)
+		if loc == nil {
+			break
+		}
+		jsPayloads = append(jsPayloads, remaining[loc[2]:loc[3]])
+		remaining = remaining[loc[1]:]
+	}
+	assert.Empty(t, strings.TrimSpace(remaining), "js-genai 1.30.0 leftover would trigger Incomplete JSON segment at the end: %q", remaining)
+	assert.Equal(t, wantPayloads, jsPayloads)
+
+	var goPayloads []string
+	for frame := range strings.SplitSeq(body, "\n\n") {
+		if frame == "" {
+			continue
+		}
+		prefix, payload, ok := strings.Cut(frame, ":")
+		require.True(t, ok && prefix == "data", "invalid go-genai SSE frame %q in body %q", frame, body)
+		goPayloads = append(goPayloads, strings.TrimSpace(payload))
+	}
+	assert.Equal(t, wantPayloads, goPayloads)
+}
+
+func TestPingData_UsesEmptyFrameForGeminiFormat(t *testing.T) {
+	t.Run("default format writes SSE comment ping", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		require.NoError(t, PingData(c))
+		assert.Equal(t, ": PING\n\n", recorder.Body.String())
+	})
+
+	t.Run("gemini format writes empty SSE frame", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", nil)
+		common.SetContextKey(c, constant.ContextKeyRelayFormat, types.RelayFormatGemini)
+
+		require.NoError(t, PingData(c))
+		assert.Equal(t, "\n\n", recorder.Body.String())
+	})
+}
+
+func TestStartStreamKeepAlive_GeminiUsesEmptyFrame(t *testing.T) {
+	writer := &headerCommitWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		headerStarted:    make(chan struct{}),
+	}
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", nil)
+	common.SetContextKey(c, constant.ContextKeyRelayFormat, types.RelayFormatGemini)
+
+	stop := StartStreamKeepAlive(c, time.Millisecond)
+	defer stop()
+	select {
+	case <-writer.headerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive did not start")
+	}
+	stop()
+
+	require.NoError(t, StringData(c, `{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}`))
+
+	body := writer.Body.String()
+	assert.NotContains(t, body, ": PING")
+	assert.True(t, strings.HasPrefix(body, "\n\n"), "expected leading empty SSE frame, got %q", body)
+	assertGeminiSDKCompatibleSSE(t, body, []string{`{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}`})
+}
+
+func TestStreamScannerHandler_GeminiPingUsesEmptyFrame(t *testing.T) {
+	setting := operation_setting.GetGeneralSetting()
+	oldEnabled := setting.PingIntervalEnabled
+	oldSeconds := setting.PingIntervalSeconds
+	setting.PingIntervalEnabled = true
+	setting.PingIntervalSeconds = 1
+	t.Cleanup(func() {
+		setting.PingIntervalEnabled = oldEnabled
+		setting.PingIntervalSeconds = oldSeconds
+	})
+
+	cases := []struct {
+		name string
+		info *relaycommon.RelayInfo
+	}{
+		{
+			name: "relay format gemini",
+			info: &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatGemini,
+				ChannelMeta: &relaycommon.ChannelMeta{},
+			},
+		},
+		{
+			name: "legacy relay mode gemini without format",
+			info: &relaycommon.RelayInfo{
+				RelayMode:   relayconstant.RelayModeGemini,
+				ChannelMeta: &relaycommon.ChannelMeta{},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			wantPayloads := []string{
+				`{"candidates":[{"content":{"parts":[{"text":"part-0"}]}}]}`,
+				`{"candidates":[{"content":{"parts":[{"text":"part-1"}]}}]}`,
+				`{"candidates":[{"content":{"parts":[{"text":"part-2"}]}}]}`,
+			}
+			go func() {
+				defer pw.Close()
+				for i, payload := range wantPayloads {
+					fmt.Fprintf(pw, "data: %s\n\n", payload)
+					if i < len(wantPayloads)-1 {
+						time.Sleep(650 * time.Millisecond)
+					}
+				}
+			}()
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", nil)
+
+			resp := &http.Response{Body: pr}
+			StreamScannerHandler(c, resp, tc.info, func(data string, _ *StreamResult) {
+				assert.NoError(t, StringData(c, data))
+			})
+
+			body := recorder.Body.String()
+			assert.NotContains(t, body, ": PING")
+			// At least 1 empty keep-alive frame should appear mid-stream between data frames.
+			assert.Contains(t, body, "\n\n\n\ndata: ", "expected mid-stream empty keep-alive frame between data events in %q", body)
+			assertGeminiSDKCompatibleSSE(t, body, wantPayloads)
+		})
+	}
 }
 
 // ---------- StreamStatus integration ----------

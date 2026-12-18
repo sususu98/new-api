@@ -552,6 +552,9 @@ func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {
 	info := genBaseRelayInfo(c, request)
 	info.RelayFormat = types.RelayFormatGemini
 	info.ShouldIncludeUsage = false
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyRelayFormat, info.RelayFormat)
+	}
 
 	return info
 }
@@ -795,6 +798,9 @@ func GenRelayInfo(c *gin.Context, relayFormat types.RelayFormat, request dto.Req
 		return nil, errors.New("failed to build relay info")
 	}
 
+	if c != nil && info.RelayFormat != "" {
+		common.SetContextKey(c, constant.ContextKeyRelayFormat, info.RelayFormat)
+	}
 	info.InitRequestConversionChain()
 	return info, nil
 }
