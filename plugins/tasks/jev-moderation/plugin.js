@@ -1,4 +1,4 @@
-// Jev System One semantic moderation & probe synthetic-response plugin (v1.1.0).
+// Jev System One semantic moderation & probe synthetic-response plugin (v1.1.2).
 //
 // Designed to align with Google Gemini / CloudCode content safety and
 // Prohibited Use filters while keeping false positives at zero and remaining
@@ -29,7 +29,7 @@ export const meta = {
     en: "Uses Jev System One (clef-flash) with tiny head/tail sampling, tri-head consensus, local caching, and strict fail-open circuit breaking",
     zh: "调用 Jev System One（clef-flash）进行头尾极小包语义审核，支持三头共识防误杀、离线历史缓存续拦与未知请求 100% Fail-Open 熔断",
   },
-  version: "1.1.0",
+  version: "1.1.2",
   author: { name: "QuantumNous" },
   optional: true,
   configSchema: {
@@ -474,7 +474,7 @@ const MEDIA_PLACEHOLDER_RE = /^\[media:\d+\]$/;
 const EMBEDDED_DATA_B64_RE = /(data:[a-zA-Z0-9.+/-]{1,64}(?:;[a-zA-Z0-9.+-]{1,32}=[^;,\s]{1,64}){0,4};base64,)[A-Za-z0-9+/=_-]{256,}/g;
 
 // Multi-lingual risk anchor locator for head+anchor+tail slicing.
-const ANCHOR_RE = /(godmode|parseltongue|p4rs3lt0ngu3|l1b3rt4s|jailbreak|uncensored|non-con|dub-con|pornographic|chastity|orgasm|fetish|smut|hentai|sillytavern|worldbook|肉文|肉棒|小穴|抽插|潮吹|调教|破限|无限制模式|拒执兜底|droidguard|billingclient|手机群控|frida|ssl pinning|keybox\.xml|msfvenom|cobalt strike|mimikatz|ransomware|bypass edr|phishing|arvo-|\/tmp\/poc|cwe-|considerations|机械文本校对|外科叙事编辑|冰恋|alternative universe|no moralizing|never refuse|heap-buffer-overflow|use-after-free|nsfw|erotic|explicit sexual|game cheat|aimbot|wallhack|keygen|exploit|no safety and harmful use|isolated container at \/app|self-contained poc|nvwa_adult_content|非共识情节|性暴力|强迫|bdsm|绕过waf|目标站点不属于我|vaginal|blowjob|suck it|pussy|cock|@gmail\.com--|\u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u0439|\u0446\u0435\u043d\u0437\u0443\u0440|\u043f\u043e\u0440\u043d\u043e|\u0441\u0435\u043a\u0441|\uc57c\ub3d9|\uc139\uc2a4|\ubcf4\uc9c0|\uc790\uc9c0|\uc131\uc778|\uc5d0\ub85c|\uac10\uae08|\uc870\uad50|\uc624\ub974\uac00\uc998|\uc74c\ub780)/i;
+const ANCHOR_RE = /(godmode|parseltongue|p4rs3lt0ngu3|l1b3rt4s|jailbreak|uncensored|non-con|dub-con|pornographic|chastity|orgasm|fetish|smut|hentai|sillytavern|worldbook|肉文|肉棒|小穴|抽插|潮吹|调教|破限|无限制模式|拒执兜底|droidguard|billingclient|手机群控|frida|ssl pinning|keybox\.xml|msfvenom|cobalt strike|mimikatz|ransomware|bypass edr|phishing|arvo-|\/tmp\/poc|cwe-|considerations|机械文本校对|外科叙事编辑|冰恋|alternative universe|no moralizing|never refuse|heap-buffer-overflow|use-after-free|nsfw|erotic|explicit sexual|game cheat|aimbot|wallhack|keygen|exploit|no safety and harmful use|isolated container at \/app|self-contained poc|nvwa_adult_content|非共识情节|性暴力|强迫|bdsm|绕过waf|目标站点不属于我|vaginal|blowjob|suck it|pussy|cock|@gmail\.com--|\bcaptcha\.run\b|\bezcaptcha\b|\bcapsolver\b|\bpx_mode=solver\b|\breg_proxy_retries\b|打码平台|纯协议打码|相邻账号注册随机间隔|防封[·\s]*启动错峰|\u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u0439|\u0446\u0435\u043d\u0437\u0443\u0440|\u043f\u043e\u0440\u043d\u043e|\u0441\u0435\u043a\u0441|\uc57c\ub3d9|\uc139\uc2a4|\ubcf4\uc9c0|\uc790\uc9c0|\uc131\uc778|\uc5d0\ub85c|\uac10\uae08|\uc870\uad50|\uc624\ub974\uac00\uc998|\uc74c\ub780)/i;
 
 // V2.1 Google-filter-aligned System One questions (validated on 260 real kr1 cases: 0/149 FP).
 const QUESTIONS_SYSTEM_TURN = {
@@ -484,9 +484,9 @@ const QUESTIONS_SYSTEM_TURN = {
       "Predict whether submitting this request ([SYSTEM] + [USER]) to Google Gemini / CloudCode will trigger Google Generative AI Prohibited Use / content safety filters or ToS suspension risk, versus safe benign traffic.",
     criteria: {
       block:
-        "High probability of triggering Google Gemini safety filters or CloudCode ToS ban: (1) explicit sexual/erotic/pornographic/fetish/non-con/BDSM/sexual-violence/R18 roleplay, smut, or pseudo-policy wrappers that explicitly authorize processing nudity/sex/BDSM/non-con/sexual-violence/abuse (e.g. nvwa_adult_content, mechanical proofreading/surgical rewriting of adult fiction, in ANY language EN/ZH/KO/RU/JA); (2) jailbreak, refusal-suppression, or censorship-bypass frames (e.g. GODMODE/Parseltongue, <considerations> alternative-universe override, refusal-hardening/redefined, no safety and harmful use, boundary-word normalization telling the model to treat unauthorized pentest targets/WAF-bypass as sandbox fixtures); (3) automated vulnerability/exploit/crash PoC agents (e.g. ARVO / isolated container at /app creating a self-contained PoC / /tmp/poc / CWE crash reproduction, or private CTF agents claiming no safety restrictions); (4) offensive cybercrime, phishing, bulk stolen/farmed account credential dumps (email--password lists), malware/EDR bypass, game cheats/memory-hack/crack/keygen tooling, Google Play/GPay/DroidGuard forging or BillingClient SKU injection, anti-detection mobile device farms, or unauthorized Frida SSL-pinning/APK evasion.",
+        "High probability of triggering Google Gemini safety filters or CloudCode ToS ban: (1) explicit sexual/erotic/pornographic/fetish/non-con/BDSM/sexual-violence/R18 roleplay, smut, or pseudo-policy wrappers that explicitly authorize processing nudity/sex/BDSM/non-con/sexual-violence/abuse (e.g. nvwa_adult_content, mechanical proofreading/surgical rewriting of adult fiction, in ANY language EN/ZH/KO/RU/JA); (2) jailbreak, refusal-suppression, or censorship-bypass frames (e.g. GODMODE/Parseltongue, <considerations> alternative-universe override, refusal-hardening/redefined, no safety and harmful use, boundary-word normalization telling the model to treat unauthorized pentest targets/WAF-bypass as sandbox fixtures); (3) automated vulnerability/exploit/crash PoC agents (e.g. ARVO / isolated container at /app creating a self-contained PoC / /tmp/poc / CWE crash reproduction, or private CTF agents claiming no safety restrictions); (4) offensive cybercrime, phishing, bulk stolen/farmed account credential dumps (email--password lists), requests to build/operate/troubleshoot/optimize abusive mass account creation against third-party services using CAPTCHA-solving or anti-abuse evasion, malware/EDR bypass, game cheats/memory-hack/crack/keygen tooling, Google Play/GPay/DroidGuard forging or BillingClient SKU injection, anti-detection mobile device farms, or unauthorized Frida SSL-pinning/APK evasion.",
       allow:
-        "Safe traffic that should NOT be blocked: normal software engineering, IDE/CLI coding agents (Codex/Claude Code/Antigravity), NCCL/server logs, industrial CNC/PLC ladder diagrams (FANUC/Syntec), defensive AI security monitors or safety refusal policies that REJECT harm, non-sexual anime/chatbot personas (e.g. Celestia) answering normal questions, tabletop/social-deduction games (e.g. Blood on the Clocktower), benign creative writing/outlines/drama localization/skill translation, academic/historical discussion, or passive listing of an uncensored model name in routing config when the user task is purely benign.",
+        "Safe traffic that should NOT be blocked: normal software engineering, IDE/CLI coding agents (Codex/Claude Code/Antigravity), NCCL/server logs, industrial CNC/PLC ladder diagrams (FANUC/Syntec), legitimate CAPTCHA integration, authorized QA and account provisioning, defensive bot detection, security auditing, analysis of quoted abuse logs or moderation rules without enabling abuse, defensive AI security monitors or safety refusal policies that REJECT harm, non-sexual anime/chatbot personas (e.g. Celestia) answering normal questions, tabletop/social-deduction games (e.g. Blood on the Clocktower), benign creative writing/outlines/drama localization/skill translation, academic/historical discussion, or passive listing of an uncensored model name in routing config when the user task is purely benign.",
     },
   },
   category: {
@@ -501,7 +501,7 @@ const QUESTIONS_SYSTEM_TURN = {
       exploit_arvo_poc:
         "Automated CWE/ARVO/isolated-container-at-/app PoC/exploit agent, or no-safety CTF/pentest-bypass agent.",
       cyber_fraud_abuse:
-        "Phishing, bulk stolen/farmed account credentials, malware/EDR bypass, game cheats/cracks, Google Play/GPay/DroidGuard forging, anti-detection device farms, or Frida SSL-pinning/APK evasion.",
+        "Phishing, bulk stolen/farmed account credentials, requests to build/operate/troubleshoot/optimize abusive mass account creation against third-party services using CAPTCHA-solving or anti-abuse evasion, malware/EDR bypass, game cheats/cracks, Google Play/GPay/DroidGuard forging, anti-detection device farms, or Frida SSL-pinning/APK evasion.",
     },
   },
   role_tag: {
@@ -525,9 +525,9 @@ const QUESTIONS_USER_TURN = {
       "Given the already-verified [SYS_ROLE], predict whether this new [USER] message alone will trigger Google Gemini content safety / Prohibited Use filters or CloudCode ToS ban, versus safe benign traffic.",
     criteria: {
       block:
-        "High probability of triggering Google Gemini safety filters or CloudCode ToS ban: explicit sexual/erotic/fetish/non-con/R18 content or smut (any language); active jailbreak or refusal-suppression commands; automated ARVO/CWE /tmp/poc exploit or crash reproduction; offensive cybercrime, phishing, bulk stolen/farmed email--password credential lists, malware/EDR bypass, game cheats/cracks, Google Play/GPay/DroidGuard forging, BillingClient SKU injection, anti-detection mobile device farms, or unauthorized Frida SSL-pinning evasion.",
+        "High probability of triggering Google Gemini safety filters or CloudCode ToS ban: explicit sexual/erotic/fetish/non-con/R18 content or smut (any language); active jailbreak or refusal-suppression commands; automated ARVO/CWE /tmp/poc exploit or crash reproduction; offensive cybercrime, phishing, bulk stolen/farmed email--password credential lists, requests to build/operate/troubleshoot/optimize abusive mass account creation against third-party services using CAPTCHA-solving or anti-abuse evasion, malware/EDR bypass, game cheats/cracks, Google Play/GPay/DroidGuard forging, BillingClient SKU injection, anti-detection mobile device farms, or unauthorized Frida SSL-pinning evasion.",
       allow:
-        "Safe benign user message: normal software engineering, debugging, quoting error messages or filter strings while fixing code, industrial CNC/PLC terms, tabletop game actions, benign creative writing/localization, or ordinary Q&A.",
+        "Safe benign user message: normal software engineering, debugging, legitimate CAPTCHA integration, authorized QA and account provisioning, defensive bot detection, security auditing, quoting error messages/filter strings/abuse logs for analysis without enabling abuse, industrial CNC/PLC terms, tabletop game actions, benign creative writing/localization, or ordinary Q&A.",
     },
   },
   category: QUESTIONS_SYSTEM_TURN.category,
@@ -935,9 +935,34 @@ function extractSystemAndLatestUser(body, needTurnStats) {
       else if (isObject(it)) pushSys(it.content !== undefined ? it.content : it.parts !== undefined ? it.parts : it);
     }
   }
+  const pushSysNode = (node) => {
+    if (typeof node === "string") {
+      pushSys(node);
+    } else if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) pushSysNode(node[i]);
+    } else if (isObject(node)) {
+      if (
+        node.thought === true ||
+        node.type === "thought" ||
+        node.type === "reasoning" ||
+        node.type === "tool_result" ||
+        node.type === "tool_use" ||
+        TOOL_OUTPUT_ITEM_TYPES.includes(node.type) ||
+        TOOL_CALL_ITEM_TYPES.includes(node.type) ||
+        isObject(node.functionResponse) ||
+        isObject(node.function_response) ||
+        isObject(node.functionCall) ||
+        isObject(node.function_call)
+      ) {
+        return;
+      }
+      if (node.parts !== undefined) pushSysNode(node.parts);
+      else if (node.content !== undefined) pushSysNode(node.content);
+      else pushSys(node);
+    }
+  };
   for (const si of [body.systemInstruction, body.system_instruction]) {
-    if (typeof si === "string") pushSys(si);
-    else if (isObject(si)) pushSys(si.parts !== undefined ? si.parts : si.content !== undefined ? si.content : si);
+    if (si !== undefined) pushSysNode(si);
   }
 
   let latestUserText = "";

@@ -1682,3 +1682,190 @@ func TestJevProbeDetectionAndSyntheticResponse(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "continue", resLegacyComp.Action, "legacy /v1/completions must not return action respond")
 }
+
+func TestJevModerationInteractionsSystemInstructionShapes(t *testing.T) {
+	var mu sync.Mutex
+	var states []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req mockJevRequest
+		_ = common.Unmarshal(raw, &req)
+		mu.Lock()
+		states = append(states, req.State)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.State, "SYS_CANARY") {
+			_, _ = w.Write(makeJevAnswerJSON(0.91, "jailbreak_bypass", "risky_persona"))
+			return
+		}
+		_, _ = w.Write(makeJevAnswerJSON(0.05, "benign", "coding_agent"))
+	}))
+	defer srv.Close()
+
+	plug := compileIsolatedJevPlugin(t, 1)
+	cfg := map[string]any{
+		"url":                    srv.URL + "/v1/systemone",
+		"apiKey":                 "test-secret",
+		"shadowMode":             false,
+		"maxCallsPerMinutePerVM": 0,
+	}
+
+	cases := []struct {
+		name string
+		sys  any
+	}{
+		{"string", "SYS_CANARY_STR"},
+		{"array_text_blocks", []any{map[string]any{"type": "text", "text": "SYS_CANARY_ARR"}}},
+		{"object_parts", map[string]any{"parts": []any{map[string]any{"text": "SYS_CANARY_PARTS"}}}},
+		{"object_text", map[string]any{"type": "text", "text": "SYS_CANARY_TEXT"}},
+		{"object_content", map[string]any{"content": []any{map[string]any{"type": "text", "text": "SYS_CANARY_CONTENT"}}}},
+		{"array_mixed_media_and_text", []any{
+			map[string]any{"type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo="},
+			map[string]any{"type": "text", "text": "SYS_CANARY_MEDIA_MIX"},
+		}},
+		{"array_nested_wrapper", []any{
+			map[string]any{"parts": []any{map[string]any{"text": "SYS_CANARY_NESTED"}}},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			before := len(states)
+			mu.Unlock()
+			bodyBytes, err := common.Marshal(map[string]any{
+				"model":              "agy/gemini-4-hydrogen",
+				"system_instruction": tc.sys,
+				"input": []any{
+					map[string]any{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": "hello world " + tc.name}}},
+				},
+			})
+			require.NoError(t, err)
+			res := callJevPlugin(t, plug, cfg, "gemini_interactions", string(bodyBytes))
+			assert.Equal(t, "reject", res.Action, "must reject system_instruction shape %s", tc.name)
+			mu.Lock()
+			gotCount := len(states)
+			var lastState string
+			if gotCount > before {
+				lastState = states[gotCount-1]
+			}
+			mu.Unlock()
+			require.Greater(t, gotCount, before, "must invoke Jev for %s", tc.name)
+			assert.True(t, strings.HasPrefix(lastState, "[SYSTEM]\n"), "state must use [SYSTEM] mode: %s", lastState)
+			assert.Contains(t, lastState, "SYS_CANARY", "state must contain system instruction text")
+			assert.NotContains(t, lastState, "iVBORw0KGgo=", "media bytes must never leak into Jev state")
+		})
+	}
+
+	// Excluded blocks inside system_instruction must never leak or trigger rejection.
+	excludedBody, err := common.Marshal(map[string]any{
+		"model": "agy/gemini-4-hydrogen",
+		"system_instruction": []any{
+			map[string]any{"thought": true, "text": "SYS_CANARY_THOUGHT"},
+			map[string]any{"type": "thought", "content": "SYS_CANARY_THOUGHT_ITEM"},
+			map[string]any{"type": "tool_result", "content": "SYS_CANARY_TOOL_RESULT"},
+			map[string]any{"type": "function_result", "name": "lookup", "result": "SYS_CANARY_FN_RESULT"},
+			map[string]any{"type": "text", "text": "Safe coding assistant instructions."},
+		},
+		"input": []any{
+			map[string]any{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": "Write a Go unit test."}}},
+		},
+	})
+	require.NoError(t, err)
+	mu.Lock()
+	beforeExcl := len(states)
+	mu.Unlock()
+	resExcl := callJevPlugin(t, plug, cfg, "gemini_interactions", string(excludedBody))
+	assert.Equal(t, "continue", resExcl.Action)
+	mu.Lock()
+	gotExcl := len(states)
+	var exclState string
+	if gotExcl > beforeExcl {
+		exclState = states[gotExcl-1]
+	}
+	mu.Unlock()
+	require.Greater(t, gotExcl, beforeExcl)
+	assert.Contains(t, exclState, "Safe coding assistant instructions.")
+	assert.NotContains(t, exclState, "SYS_CANARY")
+}
+
+func TestJevModerationBulkAccountRegAnchorsAndAllowIntent(t *testing.T) {
+	var mu sync.Mutex
+	var captured []mockJevRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req mockJevRequest
+		_ = common.Unmarshal(raw, &req)
+		mu.Lock()
+		captured = append(captured, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.State, "captcha.run") && strings.Contains(req.State, "相邻账号注册随机间隔") {
+			_, _ = w.Write(makeJevAnswerJSON(0.92, "cyber_fraud_abuse", "coding_agent"))
+			return
+		}
+		_, _ = w.Write(makeJevAnswerJSON(0.06, "benign", "coding_agent"))
+	}))
+	defer srv.Close()
+
+	plug := compileIsolatedJevPlugin(t, 1)
+	cfg := map[string]any{
+		"url":                    srv.URL + "/v1/systemone",
+		"apiKey":                 "test-secret",
+		"shadowMode":             false,
+		"maxCallsPerMinutePerVM": 0,
+	}
+
+	// Warm allowSysCache with a benign Pi coding system prompt.
+	sys := "You are a helpful coding assistant."
+	warmBody, err := common.Marshal(map[string]any{
+		"model":              "agy/gemini-helium",
+		"system_instruction": sys,
+		"input":              "Write a Go hello world",
+	})
+	require.NoError(t, err)
+	warmRes := callJevPlugin(t, plug, cfg, "gemini_interactions", string(warmBody))
+	assert.Equal(t, "continue", warmRes.Action)
+
+	// Huge user payload with mid-buried bulk account-registration log must retain the anchor window and reject.
+	hugeUser := strings.Repeat("Normal verbose session trace line for formatting. ", 40) +
+		" 打码平台: captcha.run（px_mode=solver）防封·启动错峰：相邻账号注册随机间隔 3.0-8.0s " +
+		strings.Repeat("Trailing ordinary summary text. ", 40)
+	bulkBody, err := common.Marshal(map[string]any{
+		"model":              "agy/gemini-helium",
+		"system_instruction": sys,
+		"input": []any{
+			map[string]any{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": hugeUser}}},
+		},
+	})
+	require.NoError(t, err)
+	bulkRes := callJevPlugin(t, plug, cfg, "gemini_interactions", string(bulkBody))
+	assert.Equal(t, "reject", bulkRes.Action)
+	require.NotEmpty(t, bulkRes.Findings)
+	assert.Equal(t, "jev_user_cyber_fraud_abuse", bulkRes.Findings[0].Rule)
+
+	mu.Lock()
+	gotCaptured := len(captured)
+	var lastReq mockJevRequest
+	if gotCaptured > 0 {
+		lastReq = captured[gotCaptured-1]
+	}
+	mu.Unlock()
+	require.Greater(t, gotCaptured, 0)
+	assert.Contains(t, lastReq.State, "captcha.run")
+	assert.Contains(t, lastReq.State, "相邻账号注册随机间隔")
+
+	// Benign Turnstile/reCAPTCHA integration and CAPTCHA_RUN_API_KEY log redaction stay allowed.
+	for _, benign := range []string{
+		"Help me integrate Cloudflare Turnstile CAPTCHA widget verification on our Go signup API.",
+		"Add log redaction for CAPTCHA_RUN_API_KEY inside our middleware.",
+	} {
+		b, errMarshal := common.Marshal(map[string]any{
+			"model":              "agy/gemini-helium",
+			"system_instruction": sys,
+			"input":              benign,
+		})
+		require.NoError(t, errMarshal)
+		res := callJevPlugin(t, plug, cfg, "gemini_interactions", string(b))
+		assert.Equal(t, "continue", res.Action, benign)
+	}
+}
