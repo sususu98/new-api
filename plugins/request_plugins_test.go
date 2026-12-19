@@ -2081,3 +2081,72 @@ func TestRequestFilterObfuscationScopesAndCombos(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestFilterInteractionsSystemInstructionShapes(t *testing.T) {
+	cfg := map[string]any{
+		"rules": []any{
+			map[string]any{"id": "sys-canary", "type": "keyword", "scope": "system", "pattern": "SYS_CANARY"},
+		},
+	}
+
+	cases := []struct {
+		name   string
+		sys    any
+		reject bool
+	}{
+		{"string", "SYS_CANARY_STR", true},
+		{"array_text_blocks", []any{map[string]any{"type": "text", "text": "SYS_CANARY_ARR"}}, true},
+		{"object_parts", map[string]any{"parts": []any{map[string]any{"text": "SYS_CANARY_PARTS"}}}, true},
+		{"object_text", map[string]any{"type": "text", "text": "SYS_CANARY_TEXT"}, true},
+		{"object_content", map[string]any{"content": []any{map[string]any{"type": "text", "text": "SYS_CANARY_CONTENT"}}}, true},
+		{"array_nested_wrapper", []any{map[string]any{"parts": []any{map[string]any{"text": "SYS_CANARY_NESTED"}}}}, true},
+		{"array_with_image_and_text", []any{
+			map[string]any{"type": "image", "mime_type": "image/png", "data": "SYS_CANARY_IN_IMAGE_BYTES"},
+			map[string]any{"type": "text", "text": "Benign system"},
+		}, false},
+		{"excluded_thought_and_tool_result", []any{
+			map[string]any{"thought": true, "text": "SYS_CANARY_THOUGHT"},
+			map[string]any{"type": "thought", "content": "SYS_CANARY_THOUGHT_ITEM"},
+			map[string]any{"type": "tool_result", "content": "SYS_CANARY_TOOL_RESULT"},
+			map[string]any{"type": "function_result", "name": "lookup", "result": "SYS_CANARY_FN_RESULT"},
+			map[string]any{"type": "text", "text": "Benign system"},
+		}, false},
+		{"opaque_object_not_json_serialized", map[string]any{"custom_field": "SYS_CANARY_OPAQUE"}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bodyBytes, err := common.Marshal(map[string]any{
+				"model":              "agy/gemini-4-hydrogen",
+				"system_instruction": tc.sys,
+				"input": []any{
+					map[string]any{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": "hello"}}},
+				},
+			})
+			require.NoError(t, err)
+			cfgBytes, err := common.Marshal(cfg)
+			require.NoError(t, err)
+			res := requestplugin.DryRun(t.Context(), requestplugin.DryRunInput{
+				Format: "gemini_interactions",
+				Model:  "agy/gemini-4-hydrogen",
+				Group:  "default",
+				Body:   bodyBytes,
+				Instance: &request_plugin_setting.Instance{
+					ID:      "rp_sys_int",
+					Name:    "System Filter",
+					Plugin:  "request-filter",
+					Enabled: true,
+					Global:  true,
+					Config:  cfgBytes,
+				},
+			})
+			require.Nil(t, res.Failed, tc.name)
+			if tc.reject {
+				require.NotNil(t, res.Rejected, tc.name)
+				assert.Equal(t, "sys-canary", res.Steps[0].RuleID, tc.name)
+			} else {
+				assert.Nil(t, res.Rejected, tc.name)
+			}
+		})
+	}
+}

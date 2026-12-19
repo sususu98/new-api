@@ -6,7 +6,7 @@ export const meta = {
     en: "Rejects requests whose text matches a keyword, regular expression, or multi-signal combination rule",
     zh: "拒绝文本命中关键词、正则表达式或多信号组合规则的请求",
   },
-  version: "1.3.1",
+  version: "1.3.2",
   author: { name: "QuantumNous" },
   configSchema: {
     type: "object",
@@ -737,6 +737,23 @@ const RESPONSES_USER_JSON_KEYS = ["metadata", "text"];
 // search and fetch.
 const WHOLE_BODY_FORMATS = ["openai_alpha_search", "deepseek_tools"];
 
+function collectSystemInstruction(entries, node) {
+  if (typeof node === "string") {
+    pushText(entries, node, "system");
+  } else if (Array.isArray(node)) {
+    for (const item of node) collectSystemInstruction(entries, item);
+  } else if (isObject(node)) {
+    if (node.thought === true || node.type === "thought" || node.type === "reasoning") return;
+    if (node.type === "tool_result" || node.type === "tool_use" || isToolItemType(node.type)) {
+      collectContent(entries, node, "system", false);
+      return;
+    }
+    if (node.parts !== undefined) collectSystemInstruction(entries, node.parts);
+    else if (node.content !== undefined) collectSystemInstruction(entries, node.content);
+    else collectContent(entries, node, "system", false);
+  }
+}
+
 // The text of a request in any format, tagged with its semantic scope
 // ("system", "user", "assistant", or "tools").
 function collectScopedTexts(body, format) {
@@ -791,8 +808,7 @@ function collectScopedTexts(body, format) {
     }
   }
   for (const instruction of [body.systemInstruction, body.system_instruction]) {
-    if (typeof instruction === "string") pushText(entries, instruction, "system");
-    else if (isObject(instruction)) collectContent(entries, instruction.parts, "system", false);
+    if (instruction !== undefined) collectSystemInstruction(entries, instruction);
   }
   // Tool names, descriptions and parameter schemas, in every format.
   collectTools(entries, body.tools);
