@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relay/channel"
@@ -31,13 +32,56 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	baseURL := strings.TrimRight(info.ChannelBaseUrl, "/")
 	if info.RelayMode == relayconstant.RelayModeAlphaSearch {
-		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, "/v1/alpha/search", info.ChannelType), nil
+		return relaycommon.GetFullRequestURL(baseURL, "/v1/alpha/search", info.ChannelType), nil
 	}
 	if info.RelayMode == relayconstant.RelayModeGeminiInteractions {
-		return relaycommon.GetFullRequestURL(strings.TrimRight(info.ChannelBaseUrl, "/"), relaycommon.StripSensitiveQueryParams(info.RequestURLPath), info.ChannelType), nil
+		return relaycommon.GetFullRequestURL(baseURL, relaycommon.StripSensitiveQueryParams(info.RequestURLPath), info.ChannelType), nil
 	}
-	return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, info.RequestURLPath, info.ChannelType), nil
+	requestURLPath := rewriteModelInRequestURLPath(info.RequestURLPath, info.UpstreamModelName)
+	return relaycommon.GetFullRequestURL(baseURL, requestURLPath, info.ChannelType), nil
+}
+
+func rewriteModelInRequestURLPath(requestURLPath, upstreamModelName string) string {
+	sanitizedPath := relaycommon.StripSensitiveQueryParams(requestURLPath)
+	pathOnly, rawQuery, hasQuery := strings.Cut(sanitizedPath, "?")
+
+	rewrittenPath := pathOnly
+	trimmedModel := strings.TrimSpace(upstreamModelName)
+	if trimmedModel != "" {
+		decodedPath := pathOnly
+		if parsedURL, err := url.Parse(sanitizedPath); err == nil && parsedURL.Path != "" {
+			decodedPath = parsedURL.Path
+		}
+		switch {
+		case strings.HasPrefix(decodedPath, "/v1beta/models/"), strings.HasPrefix(decodedPath, "/v1/models/"):
+			modelsIdx := strings.Index(decodedPath, "/models/")
+			prefix := decodedPath[:modelsIdx+len("/models/")]
+			rest := decodedPath[modelsIdx+len("/models/"):]
+			targetModel := strings.TrimPrefix(trimmedModel, "models/")
+			if targetModel != "" && rest != "" {
+				if colonIdx := strings.LastIndex(rest, ":"); colonIdx > 0 {
+					rewrittenPath = prefix + targetModel + rest[colonIdx:]
+				} else if opIdx := strings.Index(rest, "/operations/"); opIdx > 0 {
+					rewrittenPath = prefix + targetModel + rest[opIdx:]
+				} else {
+					rewrittenPath = prefix + targetModel
+				}
+			}
+		case strings.HasPrefix(decodedPath, "/v1/engines/") && strings.HasSuffix(decodedPath, "/embeddings"):
+			const enginesPrefix = "/v1/engines/"
+			const embeddingsSuffix = "/embeddings"
+			if len(decodedPath) > len(enginesPrefix)+len(embeddingsSuffix) {
+				rewrittenPath = enginesPrefix + trimmedModel + embeddingsSuffix
+			}
+		}
+	}
+
+	if hasQuery && rawQuery != "" {
+		return rewrittenPath + "?" + rawQuery
+	}
+	return rewrittenPath
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
